@@ -1,0 +1,358 @@
+<!--BACKUP UI from app_httpd.cpp-->
+<!doctype html>
+<html>
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>RBOT CONSOLE CONTROL</title>
+    <style>
+        * {
+            padding: 0;
+            margin: 0;
+            font-family: monospace;
+        }
+
+        * {
+            -webkit-touch-callout: none;
+            -webkit-user-select: none;
+            -khtml-user-select: none;
+            -moz-user-select: none;
+            -ms-user-select: none;
+            user-select: none;
+        }
+
+        canvas {
+            margin: auto;
+            display: block;
+
+        }
+
+        .tITULO {
+            text-align: center;
+            color: rgb(97, 97, 97);
+
+        }
+
+        .LINK {
+            color: red;
+            width: 60px;
+            margin: auto;
+            display: block;
+            font-size: 14px;
+        }
+
+        .cont_stream {
+            width: 90%;
+            max-width: 700px;
+
+            border: 1px solid red;
+            margin: auto;
+            display: block;
+        }
+
+        .cont_flex {
+            margin: 20px auto 20px;
+            width: 90%;
+            max-width: 400px;
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-around;
+        }
+
+        .cont_flex_threebuttom {
+            margin: 20px auto 20px;
+            width: 70%;
+            max-width: 400px;
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-around;
+        }
+
+        .cont_flex_stream {
+            margin: 20px auto 20px;
+            width: 70%;
+            max-width: 400px;
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-around;
+        }
+
+        .cont_flex_model {
+            margin: 20px auto 20px;
+            width: 78%;
+            max-width: 400px;
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-around;
+        }
+
+        .cont_flex_twobuttom {
+            margin: 20px auto 20px;
+            width: 93%;
+            max-width: 400px;
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-around;
+        }
+
+        .cont_flex button {
+            width: 70px;
+            height: 30px;
+            border: none;
+            background-color: red;
+            border-radius: 10px;
+            color: white;
+        }
+
+        .cont_flex_stream button {
+            width: 70px;
+            height: 30px;
+            border: none;
+            background-color: green;
+            border-radius: 10px;
+            color: white;
+        }
+
+        .cont_flex_model button {
+            width: 100px;
+            height: 30px;
+            border: none;
+            background-color: yellow;
+            border-radius: 10px;
+            color: black;
+        }
+
+        .cont_flex_threebuttom button {
+            width: 70px;
+            height: 30px;
+            border: none;
+            background-color: red;
+            border-radius: 10px;
+            color: white;
+        }
+
+        .cont_flex_twobuttom button {
+            width: 70px;
+            height: 30px;
+            border: none;
+            background-color: red;
+            border-radius: 10px;
+            color: white;
+        }
+
+        .cont_flex button:active {
+            background-color: blue;
+        }
+
+        .cont_flex_twobuttom button:active {
+            background-color: blue;
+        }
+
+        .cont_flex_threebuttom button:active {
+            background-color: blue;
+        }
+
+        .cont_flex_model button:active {
+            background-color: blue;
+        }
+
+        input {
+            -webkit-user-select: auto;
+        }
+
+        input[type=range] {
+            -webkit-appearance: none;
+            width: 300px;
+            height: 25px;
+            background: #cecece;
+            cursor: pointer;
+            margin: 0
+        }
+
+        input[type=range]:focus {
+            outline: 0
+        }
+
+        input[type=range]::-webkit-slider-runnable-track {
+            width: 100%;
+            height: 2px;
+            cursor: pointer;
+            background: #EFEFEF;
+            border-radius: 0;
+            border: 0 solid #EFEFEF
+        }
+
+        input[type=range]::-webkit-slider-thumb {
+            border: 1px solid rgba(0, 0, 30, 0);
+            height: 22px;
+            width: 22px;
+            border-radius: 50px;
+            background: #ff3034;
+            cursor: pointer;
+            -webkit-appearance: none;
+            margin-top: -10px
+        }
+    </style>
+</head>
+
+<body>
+
+    <!--  <canvas id="canvas" width="200" height="90"></canvas>  -->
+    <h1 class="tITULO">RBOT CONSOLE CONTROL</h1>
+
+    <img id="stream" src="" class="cont_stream">
+
+    <div class="cont_flex_stream">
+        <button type="button" id="toggle-stream">Open Camera</button>
+        <button type="button" id="get-still">Freeze Camera</button>
+        <button type="button" id="close-stream">Stop Camera</button>
+    </div>
+
+    <!--
+        <div class="cont_flex"><div><input type="checkbox" style="margin-right: 5px;" id="nostop" onclick="var noStop=0;if (this.checked) noStop=1;fetch(document.location.origin+'/control?var=nostop&val='+noStop);">No Stop</div></div>
+        -->
+
+    <div class="cont_flex_threebuttom">
+        <button type="button" id="leftup" ontouchstart="fetch(document.location.origin+'/control?var=car&val=6');"
+            ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
+            onmousedown="fetch(document.location.origin+'/control?var=car&val=6');"
+            onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Left Up</button>
+
+        <button type="button" id="forward" ontouchstart="fetch(document.location.origin+'/control?var=car&val=1');"
+            ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
+            onmousedown="fetch(document.location.origin+'/control?var=car&val=1');"
+            onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Forward</button>
+
+        <button type="button" id="rightup" ontouchstart="fetch(document.location.origin+'/control?var=car&val=7');"
+            ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
+            onmousedown="fetch(document.location.origin+'/control?var=car&val=7');"
+            onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Right Up</button>
+    </div>
+
+    <div class="cont_flex_twobuttom">
+        <button type="button" id="turnleft" ontouchstart="fetch(document.location.origin+'/control?var=car&val=4');"
+            ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
+            onmousedown="fetch(document.location.origin+'/control?var=car&val=4');"
+            onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Side Left</button>
+
+        <!--    <button type="button" id="Stop" ontouchstart="fetch(document.location.origin+'/control?var=car&val=3');">Stop</button>    -->
+
+        <button type="button" id="turnright" ontouchstart="fetch(document.location.origin+'/control?var=car&val=2');"
+            ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
+            onmousedown="fetch(document.location.origin+'/control?var=car&val=2');"
+            onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Side Right</button>
+    </div>
+
+    <div class="cont_flex_threebuttom">
+        <button type="button" id="leftdown" ontouchstart="fetch(document.location.origin+'/control?var=car&val=8');"
+            ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
+            onmousedown="fetch(document.location.origin+'/control?var=car&val=8');"
+            onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Left Down</button>
+
+        <button type="button" id="backward" ontouchstart="fetch(document.location.origin+'/control?var=car&val=5');"
+            ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
+            onmousedown="fetch(document.location.origin+'/control?var=car&val=5');"
+            onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Backward</button>
+
+        <button type="button" id="rightdown" ontouchstart="fetch(document.location.origin+'/control?var=car&val=9');"
+            ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
+            onmousedown="fetch(document.location.origin+'/control?var=car&val=9');"
+            onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Right Down</button>
+    </div>
+
+    <div class="cont_flex_twobuttom">
+        <button type="button" id="Contrarotate"
+            ontouchstart="fetch(document.location.origin+'/control?var=car&val=15');"
+            ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
+            onmousedown="fetch(document.location.origin+'/control?var=car&val=15');"
+            onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Turn Left</button>
+
+        <button type="button" id="clockwise" ontouchstart="fetch(document.location.origin+'/control?var=car&val=10');"
+            ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
+            onmousedown="fetch(document.location.origin+'/control?var=car&val=10');"
+            onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Turn Right</button>
+    </div>
+
+    <div class="cont_flex_model">
+        <button type="button" id="model1" onmousedown="fetch(document.location.origin+'/control?var=car&val=11');">Free
+            Control</button>
+        <button type="button" id="model2"
+            onmousedown="fetch(document.location.origin+'/control?var=model&val=2');">Obstacle Avoidance</button>
+    </div>
+
+    <div class="cont_flex_model">
+        <button type="button" id="model3"
+            onmousedown="fetch(document.location.origin+'/control?var=model&val=3');">Object Following</button>
+        <button type="button" id="model4" onmousedown="fetch(document.location.origin+'/control?var=model&val=4');">Line
+            Tracing</button>
+    </div>
+
+
+    <div class="cont_flex">
+        <div style="display: flex;align-items: center;">Servo <input type="range" id="servo" min="0" max="180"
+                value="90"
+                onchange="try{fetch(document.location.origin+'/control?var=servo&val='+this.value);}catch(e){}"></div>
+    </div>
+
+    <div class="cont_flex">
+        <div style="display: flex;align-items: center;">Speed <input type="range" id="speed" min="150" max="255"
+                value="220"
+                onchange="try{fetch(document.location.origin+'/control?var=speed&val='+this.value);}catch(e){}"></div>
+    </div>
+    <div class="cont_flex">
+        <div style="display: flex;align-items: center;">LED <input type="range" id="flash" min="0" max="255" value="0"
+                onchange="try{fetch(document.location.origin+'/control?var=flash&val='+this.value);}catch(e){}"></div>
+    </div>
+
+    <div class="cont_flex">
+        <div style="display: flex;align-items: center;">Qual. <input type="range" id="quality" min="10" max="63"
+                value="10"
+                onchange="try{fetch(document.location.origin+'/control?var=quality&val='+this.value);}catch(e){}"></div>
+    </div>
+    <div class="cont_flex">
+        <div style="display: flex;align-items: center;">Frame S. <input type="range" id="framesize" min="0" max="10"
+                value="8"
+                onchange="try{fetch(document.location.origin+'/control?var=framesize&val='+this.value);}catch(e){}">
+        </div>
+    </div>
+
+
+    <script>
+        window.onload = function () {
+            var canvas = document.getElementById("canvas");
+            var ctx = canvas.getContext("2d");
+
+            ctx.fillStyle = "rgb(255,0,0)";
+            ctx.fillRect(73, 25, 60, 35);
+            ctx.clearRect(78, 30, 50, 25);
+
+            ctx.fillRect(93, 20, 20, 5);
+            ctx.fillRect(68, 35, 5, 15);
+            ctx.fillRect(133, 35, 5, 15);
+
+            ctx.beginPath();
+            ctx.arc(92, 42, 6, 0, 2 * Math.PI, true);
+            ctx.fill();
+
+            ctx.beginPath();
+            ctx.arc(117, 42, 6, 0, 2 * Math.PI, true);
+            ctx.fill();
+
+            ctx.beginPath();
+            ctx.arc(104, 100, 35, 0, Math.PI, true);
+            ctx.fill();
+
+            ctx.clearRect(50, 85, 100, 20);
+
+        }
+
+        document.addEventListener(
+            'DOMContentLoaded', function () {
+                function b(B) { let C; switch (B.type) { case 'checkbox': C = B.checked ? 1 : 0; break; case 'range': case 'select-one': C = B.value; break; case 'button': case 'submit': C = '1'; break; default: return; }const D = `${c}/control?var=${B.id}&val=${C}`; fetch(D).then(E => { console.log(`request to ${D} finished, status: ${E.status}`) }) } var c = document.location.origin; const e = B => { B.classList.add('hidden') }, f = B => { B.classList.remove('hidden') }, g = B => { B.classList.add('disabled'), B.disabled = !0 }, h = B => { B.classList.remove('disabled'), B.disabled = !1 }, i = (B, C, D) => { D = !(null != D) || D; let E; 'checkbox' === B.type ? (E = B.checked, C = !!C, B.checked = C) : (E = B.value, B.value = C), D && E !== C ? b(B) : !D && ('aec' === B.id ? C ? e(v) : f(v) : 'agc' === B.id ? C ? (f(t), e(s)) : (e(t), f(s)) : 'awb_gain' === B.id ? C ? f(x) : e(x) : 'face_recognize' === B.id && (C ? h(n) : g(n))) }; document.querySelectorAll('.close').forEach(B => { B.onclick = () => { e(B.parentNode) } }), fetch(`${c}/status`).then(function (B) { return B.json() }).then(function (B) { document.querySelectorAll('.default-action').forEach(C => { i(C, B[C.id], !1) }) }); const j = document.getElementById('stream'), k = document.getElementById('stream-container'), l = document.getElementById('get-still'), m = document.getElementById('toggle-stream'), n = document.getElementById('face_enroll'), o = document.getElementById('close-stream'), p = () => { window.stop(), m.innerHTML = 'Start Screen' }, q = () => { j.src = `${c + ':81'}/stream`, f(k), m.innerHTML = 'Stop Stream' }; l.onclick = () => { p(), j.src = `${c}/capture?_cb=${Date.now()}`, f(k) }, o.onclick = () => { p(), e(k) }, m.onclick = () => { const B = 'Stop Stream' === m.innerHTML; B ? p() : q() }, n.onclick = () => { b(n) }, document.querySelectorAll('.default-action').forEach(B => { B.onchange = () => b(B) }); const r = document.getElementById('agc'), s = document.getElementById('agc_gain-group'), t = document.getElementById('gainceiling-group'); r.onchange = () => { b(r), r.checked ? (f(t), e(s)) : (e(t), f(s)) }; const u = document.getElementById('aec'), v = document.getElementById('aec_value-group'); u.onchange = () => { b(u), u.checked ? e(v) : f(v) }; const w = document.getElementById('awb_gain'), x = document.getElementById('wb_mode-group'); w.onchange = () => { b(w), w.checked ? f(x) : e(x) }; const y = document.getElementById('face_detect'), z = document.getElementById('face_recognize'), A = document.getElementById('framesize'); A.onchange = () => { b(A), 5 < A.value && (i(y, !1), i(z, !1)) }, y.onchange = () => { return 5 < A.value ? (alert('Please select CIF or lower resolution before enabling this feature!'), void i(y, !1)) : void (b(y), !y.checked && (g(n), i(z, !1))) }, z.onchange = () => { return 5 < A.value ? (alert('Please select CIF or lower resolution before enabling this feature!'), void i(z, !1)) : void (b(z), z.checked ? (h(n), i(y, !0)) : g(n)) }
+            });
+
+    </script>
+</body>
+
+</html>

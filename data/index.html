@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>BOBBY'S CONSOLE</title>
+    <link rel="stylesheet" href="/assets/css/bootstrap.min.css">
+    <!-- Comment this link when deploying -->
+    <!-- <link rel="stylesheet" href="css/bootstrap.min.css"> -->
+</head>
+
+<body>
+    <nav class="navbar sticky-top bg-body-tertiary">
+        <div class="container-fluid justify-content-center">
+            <a class="navbar-brand" href="#">BOBBY'S CONSOLE</a>
+            <span id="wifi-rssi" class="badge text-bg-secondary" role="status" aria-live="polite">
+                Wi-Fi: checking
+            </span>
+        </div>
+    </nav>
+    <div class="container">
+        <form class="row justify-content-center form">
+
+            <div class="col-12 justify-content-center mb-3" id="stream-container">
+                <img id="stream" src="" class="cont_stream img-thumbnail img-fluid mx-auto d-block">
+            </div>
+
+            <div class="col-lg-6 col-sm-12">
+                <div class="col-12 mb-3">
+                    <div class="btn-group col-12" role="group">
+                        <button type="button" class="btn btn-outline-success col-4" id="toggle-stream">
+                            Open Live Feed
+                        </button>
+                        <button type="button" class="btn btn-outline-success col-4" id="get-still">Freeze
+                            Camera</button>
+                        <button type="button" class="btn btn-outline-success col-4" id="close-stream">
+                            Stop Live Feed
+                        </button>
+                    </div>
+                    <div class="text-center text-muted mt-1" id="mic-status" role="status">Mic stopped</div>
+                </div>
+
+                <fieldset id="robot-motor-controls" class="border-0 p-0 m-0 w-100">
+                    <div class="col-12 mb-3">
+                        <div class="d-flex justify-content-center">
+                            <button type="button" class="btn btn-info col-4" id="Contrarotate">Turn Left
+                                (Q)</button>
+
+                            <button type="button" class="btn btn-info col-4 offset-4" id="clockwise">Turn Right
+                                (E)</button>
+                        </div>
+                    </div>
+
+                    <div class="col-12 mb-3">
+                        <div class="d-flex justify-content-center">
+                            <button type="button" id="leftup" class="btn btn-success col-4">Left Up
+                                (A+W)</button>
+
+                            <button type="button" id="forward" class="btn btn-success col-4">Forward
+                                (W)</button>
+
+                            <button type="button" id="rightup" class="btn btn-success col-4">Right Up
+                                (D+W)</button>
+                        </div>
+                    </div>
+
+                    <div class="col-12 mb-3">
+                        <div class="d-flex justify-content-center">
+                            <button type="button" id="turnleft" class="btn btn-success col-4">Side Left
+                                (A)</button>
+
+                            <button type="button" id="turnright" class="btn btn-success col-4 offset-4">Side Right
+                                (D)</button>
+                        </div>
+                    </div>
+
+                    <div class="col-12 mb-3">
+                        <div class="d-flex justify-content-center">
+                            <button type="button" id="leftdown" class="btn btn-success col-4">Left Down
+                                (A+D)</button>
+
+                            <button type="button" id="backward" class="btn btn-success col-4">Backward
+                                (D)</button>
+
+                            <button type="button" id="rightdown" class="btn btn-success col-4">Right Down
+                                (S+D)</button>
+                        </div>
+                    </div>
+
+                    <div class="col-12 mb-3">
+                        <div class="d-flex justify-content-center">
+                            <button type="button" id="model1" class="btn btn-primary col-4">Free
+                                Control</button>
+                            <button type="button" id="model2" class="btn btn-primary col-4 offset-4">Obstacle
+                                Avoidance</button>
+                        </div>
+                    </div>
+
+                    <div class="col-12">
+                        <div class="d-flex justify-content-center">
+                            <button type="button" id="model3" class="btn btn-primary col-4">Object
+                                Following</button>
+                            <button type="button" id="model4" class="btn btn-primary col-4 offset-4">Line
+                                Tracing</button>
+                        </div>
+                    </div>
+                </fieldset>
+
+                <div class="col-12 mb-3">
+                    <button type="button" class="btn btn-outline-warning w-100 mt-2" id="standby-toggle">
+                        Enter connected standby
+                    </button>
+                    <div class="small text-center text-muted mt-1" id="standby-status" role="status">
+                        Robot active; Wi-Fi and camera remain available in standby.
+                    </div>
+                </div>
+            </div>
+
+            <div class="col-lg-6 col-sm-12">
+                <div class="col-12">
+                    <label for="servo" class="form-label">Servo Position:</label>
+                    <output for="servo" id="servoValue" aria-hidden="true" class="fw-bold"></output>
+                    <input type="range" class="form-range" min="0" max="180" value="90" id="servo">
+                    <small class="form-text text-muted">Scroll over the slider to adjust by 1 degree per wheel
+                        step.</small>
+                </div>
+
+                <div class="col-12">
+                    <label for="speed" class="form-label">Motor Speed:</label>
+                    <output for="speed" id="speedValue" aria-hidden="true" class="fw-bold"></output>
+                    <input type="range" class="form-range" id="speed" min="150" max="255" value="240">
+                </div>
+
+                <div class="col-12">
+                    <label for="flash" class="form-label">LED Brightness:</label>
+                    <output for="flash" id="flashValue" aria-hidden="true" class="fw-bold"></output>
+                    <input type="range" class="form-range" id="flash" min="0" max="255" value="0">
+                </div>
+
+                <div class="col-12">
+                    <label for="quality" class="form-label">Camera Quality (0 For Higher & 63 For Lower):</label>
+                    <output for="quality" id="qualityValue" aria-hidden="true" class="fw-bold"></output>
+                    <input type="range" class="form-range" id="quality" min="10" max="63" value="15">
+                </div>
+
+                <div class="col-12">
+                    <label for="framesize" class="form-label">Camera Resolution:</label>
+                    <output for="framesize" id="framesizeValue" aria-hidden="true" class="fw-bold"></output>
+                    <input type="range" class="form-range" id="framesize" min="0" max="11" value="8">
+                </div>
+                <div class="col-12 mb-3">
+                    <label for="lcd-mode" class="form-label">LCD display:</label>
+                    <select class="form-select" id="lcd-mode">
+                        <option value="mode" selected>Motor mode</option>
+                        <option value="wifi">Wi-Fi state</option>
+                        <option value="audio">Audio packet counts</option>
+                        <option value="text">Free text</option>
+                    </select>
+                    <div id="lcd-text-controls" class="input-group mt-2" hidden>
+                        <input type="text" class="form-control" id="lcd-text" maxlength="32"
+                            placeholder="Up to 32 characters; smart punctuation is simplified">
+                        <button type="button" class="btn btn-outline-primary" id="lcd-send-text">Display</button>
+                    </div>
+                    <small id="lcd-text-help" class="form-text text-muted" hidden>
+                        Spaces and standard punctuation work. Curly quotes, long dashes, ellipses, and bullets are
+                        converted to simple ASCII equivalents; other Unicode characters are unsupported.
+                    </small>
+                    <div class="small text-muted mt-1" id="lcd-status" role="status">LCD ready</div>
+                </div>
+            </div>
+
+            <div class="col-12 mt-3 mb-3">
+                <div class="accordion" id="mic-settings-accordion">
+                    <div class="accordion-item">
+                        <h2 class="accordion-header" id="mic-settings-heading">
+                            <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse"
+                                data-bs-target="#mic-settings-panel" aria-expanded="false"
+                                aria-controls="mic-settings-panel">
+                                Mic settings
+                            </button>
+                        </h2>
+                        <div id="mic-settings-panel" class="accordion-collapse collapse"
+                            aria-labelledby="mic-settings-heading" data-bs-parent="#mic-settings-accordion">
+                            <div class="accordion-body">
+                                <div class="mb-3">
+                                    <label for="mic-playback-gain" class="form-label">
+                                        Playback gain: <output id="mic-playback-gain-value">2.5×</output>
+                                    </label>
+                                    <input type="range" class="form-range mic-setting" id="mic-playback-gain" min="0.5"
+                                        max="6" step="0.1" value="2.5">
+                                </div>
+                                <div class="mb-3">
+                                    <label for="mic-compressor-threshold" class="form-label">
+                                        Compressor threshold: <output id="mic-compressor-threshold-value">-24
+                                            dB</output>
+                                    </label>
+                                    <input type="range" class="form-range mic-setting" id="mic-compressor-threshold"
+                                        min="-40" max="-10" step="1" value="-24">
+                                </div>
+                                <div class="mb-3">
+                                    <label for="mic-compressor-ratio" class="form-label">
+                                        Compressor ratio: <output id="mic-compressor-ratio-value">3:1</output>
+                                    </label>
+                                    <input type="range" class="form-range mic-setting" id="mic-compressor-ratio" min="1"
+                                        max="12" step="1" value="3">
+                                </div>
+                                <div class="mb-3">
+                                    <label for="mic-compressor-release" class="form-label">
+                                        Compressor release: <output id="mic-compressor-release-value">250 ms</output>
+                                    </label>
+                                    <input type="range" class="form-range mic-setting" id="mic-compressor-release"
+                                        min="0.05" max="0.8" step="0.05" value="0.25">
+                                </div>
+                                <button type="button" class="btn btn-outline-secondary btn-sm"
+                                    id="mic-settings-reset">Reset defaults</button>
+                                <small class="d-block text-muted mt-2">
+                                    Changes apply immediately during playback. More gain also raises room noise;
+                                    back it down if audio becomes harsh or distorted.
+                                </small>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </form>
+    </div>
+
+    <script src="/assets/js/bootstrap.bundle.min.js"></script>
+
+    <!-- Comment this link when deploying -->
+    <!-- <script src="js/bootstrap.bundle.min.js"></script> -->
+    <script type="module" src="/assets/js/app.js"></script>
+</body>
+
+</html>
