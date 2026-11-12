@@ -4,6 +4,7 @@
 #include "esp_camera.h"
 #include <WiFi.h>
 #include <LittleFS.h>
+#include "diagnostic_log.h"
 
 const char *ssid = WIFI_AP_SSID;
 const char *password = WIFI_AP_PASSWORD;
@@ -13,8 +14,14 @@ const char *sta_ssid = WIFI_STA_SSID;
 const char *sta_password = WIFI_STA_PASSWORD;
 const char *hostname = "SELENE-BOBBY";
 
-const int unflipImage = 1;
+const int unflipImage = 0;
 const int baseImageQuality = 14;
+
+// Radio TX power. Reduced from WIFI_POWER_19_5dBm as a diagnostic load
+// reduction while investigating brownout resets under streaming load
+// (trade-off: lower throughput/range at weak signal). Toggle this value
+// for TX-power A/B tests.
+const wifi_power_t staTxPower = WIFI_POWER_19_5dBm;
 
 // Set resolution
 // FRAMESIZE_VGA,      // 640x480
@@ -25,7 +32,7 @@ const int baseImageQuality = 14;
 // FRAMESIZE_UXGA,     // 1600x1200
 const framesize_t frameSize = FRAMESIZE_VGA;
 
-const gainceiling_t ceilingGain = GAINCEILING_32X;
+const gainceiling_t ceilingGain = GAINCEILING_128X;
 
 String wifi_name;
 
@@ -47,11 +54,13 @@ String wifi_name;
 #define PCLK_GPIO_NUM 22
 
 void startCameraServer();
-void CameraWebServer_init() {
+bool CameraWebServer_init()
+{
 
-  if (!LittleFS.begin(false)) {
-    Serial.println("LittleFS mount failed");
-    return;
+  if (!LittleFS.begin(false))
+  {
+    bobbyLog("LittleFS mount failed");
+    return false;
   }
 
   camera_config_t config;
@@ -76,7 +85,7 @@ void CameraWebServer_init() {
 
   config.xclk_freq_hz = 16000000;
   config.frame_size = frameSize;
-  config.pixel_format = PIXFORMAT_JPEG;  // for streaming
+  config.pixel_format = PIXFORMAT_JPEG; // for streaming
   // config.pixel_format = PIXFORMAT_RGB565; // for face detection/recognition
   config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
   config.fb_location = CAMERA_FB_IN_PSRAM;
@@ -85,17 +94,23 @@ void CameraWebServer_init() {
 
   // if PSRAM IC present, init with UXGA resolution and higher JPEG quality
   //                      for larger pre-allocated frame buffer.
-  if (config.pixel_format == PIXFORMAT_JPEG) {
-    if (psramFound()) {
-      config.jpeg_quality = 10;
+  if (config.pixel_format == PIXFORMAT_JPEG)
+  {
+    if (psramFound())
+    {
+      config.jpeg_quality = 12;
       config.fb_count = 2;
       config.grab_mode = CAMERA_GRAB_LATEST;
-    } else {
+    }
+    else
+    {
       // Limit the frame size when PSRAM is not available
       config.frame_size = frameSize;
       config.fb_location = CAMERA_FB_IN_DRAM;
     }
-  } else {
+  }
+  else
+  {
     // Best option for face detection/recognition
     config.frame_size = FRAMESIZE_240X240;
 #if CONFIG_IDF_TARGET_ESP32S3
@@ -104,28 +119,39 @@ void CameraWebServer_init() {
   }
   // camera init
   esp_err_t err = esp_camera_init(&config);
-  if (err != ESP_OK) {
-    Serial.printf("Camera init failed with error 0x%x", err);
-    return;
+  if (err != ESP_OK)
+  {
+    bobbyLogf("Camera init failed with error 0x%x", err);
+    return false;
   }
 
   // Sensor Configs
   sensor_t *s = esp_camera_sensor_get();
 
-  //drop down frame size for higher initial frame rate
-  //s->set_framesize(s, FRAMESIZE_SXGA); //In Bytes:60000                 #9 (High)  1280x1024
-  //s->set_framesize(s, FRAMESIZE_SVGA); //In Bytes:40000                   #7 (Med)  800x600
-  //s->set_framesize(s, FRAMESIZE_QVGA); //In Bytes:10000                #4 (Low)  320x240
+  // drop down frame size for higher initial frame rate
+  // s->set_framesize(s, FRAMESIZE_SXGA); //In Bytes:60000                 #9 (High)  1280x1024
+  // s->set_framesize(s, FRAMESIZE_SVGA); //In Bytes:40000                   #7 (Med)  800x600
+  // s->set_framesize(s, FRAMESIZE_QVGA); //In Bytes:10000                #4 (Low)  320x240
   s->set_framesize(s, frameSize);
 
-  s->set_vflip(s, unflipImage);    //Flip
-  s->set_hmirror(s, unflipImage);  //Mirror
+  s->set_vflip(s, unflipImage); // Flip
+  s->set_hmirror(s, 1);         // Mirror
 
-  s->set_gainceiling(s, ceilingGain);
+  // The new sensor is so fucking dark as fuck
+  s->set_gain_ctrl(s, 1);     // auto gain on
+  s->set_exposure_ctrl(s, 1); // auto exposure on
+  s->set_awb_gain(s, 1);      // Auto White Balance enable (0 or 1)
+  // s->set_brightness(s, 1);
+  //  s->set_gainceiling(s, ceilingGain);
+  //  s->set_agc_gain(s, 25);
+  //  s->set_brightness(s, 2);
+  //  s->set_ae_level(s, 2);
+  //  s->set_aec_value(s, 900);
 
   // WiFi Connection
   WiFi.mode(WIFI_AP_STA);
-  WiFi.setTxPower(WIFI_POWER_15dBm);
+  // WiFi.mode(WIFI_MODE_AP);
+  WiFi.setTxPower(staTxPower);
 
   WiFi.softAP(ssid, password, 5);
 
@@ -135,9 +161,7 @@ void CameraWebServer_init() {
   startCameraServer();
   // WiFi.softAP(ssid, password);
   IPAddress miIP = WiFi.softAPIP();
-  Serial.print("AP IP address: ");
-  Serial.println(miIP);  // usual 192.168.4.1
-  IPAddress sIP = WiFi.localIP();
-  Serial.println("ST IP address: ");
-  Serial.println(sIP);
+  String apIp = miIP.toString();
+  bobbyLogf("AP IP address: %s", apIp.c_str());
+  return true;
 }

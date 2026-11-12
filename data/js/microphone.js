@@ -1,10 +1,10 @@
 const SAMPLE_RATE = 12048;
 const BUFFER_SAMPLES = 512;
 const MIC_DEFAULTS = {
-    gain: 2.5,
-    threshold: -24,
-    ratio: 3,
-    release: 0.25
+    gain: 0.5,
+    threshold: -10,
+    ratio: 1,
+    release: 0.05
 };
 
 export function initMicrophone() {

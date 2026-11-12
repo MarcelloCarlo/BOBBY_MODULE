@@ -6,7 +6,6 @@ export function initCamera(onStreamingChange) {
     const closeStream = document.getElementById('close-stream');
 
     function stopStream() {
-        window.stop();
         stream.removeAttribute('src');
         toggleStream.dataset.streaming = 'false';
         toggleStream.textContent = 'Open Live Feed';
@@ -14,12 +13,16 @@ export function initCamera(onStreamingChange) {
     }
 
     function startStream() {
-        stream.src = `${document.location.origin}:81/stream`;
+        stream.src = `${document.location.origin}:81/stream?_cb=${Date.now()}`;
         streamContainer.classList.remove('hidden');
         toggleStream.dataset.streaming = 'true';
         toggleStream.textContent = 'Stop Live Feed';
         onStreamingChange(true);
     }
+
+    window.addEventListener('bobby:esp32-rebooted', () => {
+        if (toggleStream.dataset.streaming === 'true') startStream();
+    });
 
     getStill.addEventListener('click', function () {
         stopStream();

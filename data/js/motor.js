@@ -78,7 +78,6 @@ export function initMotorControls() {
     }
 
     function postCarCommand(command) {
-        if (window.robotInStandby && command !== 3) return;
         if (switchingMode && command !== 3) return;
         if (command === 3) {
             if (activeMotionCommand === null && currentCommand === null) return;
@@ -95,7 +94,7 @@ export function initMotorControls() {
         activeMotionCommand = command;
         if (renewalTimer === null) {
             renewalTimer = window.setInterval(() => {
-                if (activeMotionCommand !== null && !window.robotInStandby && !switchingMode) {
+                if (activeMotionCommand !== null && !switchingMode) {
                     queueCarCommand(activeMotionCommand);
                 }
             }, MOVEMENT_RENEW_INTERVAL_MS);
@@ -121,7 +120,6 @@ export function initMotorControls() {
     }
 
     function updateMovement() {
-        if (window.robotInStandby) return;
         postCarCommand(activePointerCommand ?? getKeyboardCommand());
     }
 
@@ -132,7 +130,6 @@ export function initMotorControls() {
 
         button.addEventListener('pointerdown', event => {
             event.preventDefault();
-            if (window.robotInStandby) return;
             button.setPointerCapture(event.pointerId);
             pointerCommands.set(event.pointerId, command);
             activePointerCommand = command;
@@ -160,7 +157,6 @@ export function initMotorControls() {
     ];
     modelCommands.forEach(([id, variable, value]) => {
         document.getElementById(id)?.addEventListener('click', () => {
-            if (window.robotInStandby) return;
             stopRenewals();
             activeMotionCommand = null;
             activePointerCommand = null;
@@ -203,17 +199,6 @@ export function initMotorControls() {
         updateMovement();
     }
 
-    window.addEventListener('robotstandbychange', () => {
-        stopRenewals();
-        pressedKeys.clear();
-        pointerCommands.clear();
-        activePointerCommand = null;
-        activeMotionCommand = null;
-        pendingCarCommand = null;
-        pendingModeAction = null;
-        switchingMode = false;
-        currentCommand = null;
-    });
     window.addEventListener('blur', stopMovement);
     document.addEventListener('visibilitychange', () => {
         if (document.hidden) stopMovement();

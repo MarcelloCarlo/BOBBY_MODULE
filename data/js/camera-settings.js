@@ -178,7 +178,8 @@ export function initCameraSettings() {
         })
         .then(status => {
             document.querySelectorAll('.default-action').forEach(control => {
-                if (Object.prototype.hasOwnProperty.call(status, control.id)) {
+                if (control.type !== 'range' &&
+                    Object.prototype.hasOwnProperty.call(status, control.id)) {
                     setControlValue(control, status[control.id]);
                 }
             });

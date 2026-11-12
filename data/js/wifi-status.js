@@ -1,8 +1,9 @@
-const WIFI_STATUS_POLL_INTERVAL_MS = 3000;
+const WIFI_STATUS_POLL_INTERVAL_MS = 5000;
 
 export function initWifiStatus() {
     const indicator = document.getElementById('wifi-rssi');
     let requestInFlight = false;
+    let lastBootCount = null;
 
     async function updateWifiStatus() {
         if (requestInFlight) return;
@@ -17,6 +18,13 @@ export function initWifiStatus() {
             }
 
             const status = await response.json();
+            if (Number.isFinite(status.bootCount)) {
+                if (lastBootCount !== null && status.bootCount !== lastBootCount) {
+                    window.dispatchEvent(new CustomEvent('bobby:esp32-rebooted'));
+                }
+                lastBootCount = status.bootCount;
+            }
+
             if (status.wifiConnected !== true) {
                 indicator.textContent = 'Wi-Fi: disconnected';
                 indicator.className = 'badge text-bg-danger';

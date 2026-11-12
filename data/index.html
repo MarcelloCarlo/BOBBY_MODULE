@@ -6,6 +6,7 @@
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>BOBBY'S CONSOLE</title>
     <link rel="stylesheet" href="/assets/css/bootstrap.min.css">
+    <link rel="stylesheet" href="/assets/css/device-logs.css">
     <!-- Comment this link when deploying -->
     <!-- <link rel="stylesheet" href="css/bootstrap.min.css"> -->
 </head>
@@ -41,7 +42,7 @@
                     <div class="text-center text-muted mt-1" id="mic-status" role="status">Mic stopped</div>
                 </div>
 
-                <fieldset id="robot-motor-controls" class="border-0 p-0 m-0 w-100">
+                <div class="border-0 p-0 m-0 w-100">
                     <div class="col-12 mb-3">
                         <div class="d-flex justify-content-center">
                             <button type="button" class="btn btn-info col-4" id="Contrarotate">Turn Left
@@ -105,15 +106,6 @@
                                 Tracing</button>
                         </div>
                     </div>
-                </fieldset>
-
-                <div class="col-12 mb-3">
-                    <button type="button" class="btn btn-outline-warning w-100 mt-2" id="standby-toggle">
-                        Enter connected standby
-                    </button>
-                    <div class="small text-center text-muted mt-1" id="standby-status" role="status">
-                        Robot active; Wi-Fi and camera remain available in standby.
-                    </div>
                 </div>
             </div>
 
@@ -141,20 +133,29 @@
                 <div class="col-12">
                     <label for="quality" class="form-label">Camera Quality (0 For Higher & 63 For Lower):</label>
                     <output for="quality" id="qualityValue" aria-hidden="true" class="fw-bold"></output>
-                    <input type="range" class="form-range" id="quality" min="10" max="63" value="15">
+                    <input type="range" class="form-range" id="quality" min="0" max="63" value="15">
+                    <div class="form-check form-switch mt-2">
+                        <input class="form-check-input default-action" type="checkbox" role="switch" id="autoquality"
+                            checked>
+                        <label class="form-check-label" for="autoquality">Auto image quality for weak Wi-Fi</label>
+                    </div>
+                    <small class="form-text text-muted">
+                        Automatically reduces image size at weak signal and restores your selected quality when
+                        Wi-Fi recovers. Microphone feed stays on.
+                    </small>
                 </div>
 
                 <div class="col-12">
                     <label for="framesize" class="form-label">Camera Resolution:</label>
                     <output for="framesize" id="framesizeValue" aria-hidden="true" class="fw-bold"></output>
-                    <input type="range" class="form-range" id="framesize" min="0" max="11" value="8">
+                    <input type="range" class="form-range" id="framesize" min="0" max="13" value="8">
                 </div>
                 <div class="col-12 mb-3">
                     <label for="lcd-mode" class="form-label">LCD display:</label>
                     <select class="form-select" id="lcd-mode">
-                        <option value="mode" selected>Motor mode</option>
+                        <option value="logs" selected>Bobby logs</option>
+                        <option value="mode">Motor mode</option>
                         <option value="wifi">Wi-Fi state</option>
-                        <option value="audio">Audio packet counts</option>
                         <option value="text">Free text</option>
                     </select>
                     <div id="lcd-text-controls" class="input-group mt-2" hidden>
@@ -185,32 +186,32 @@
                             <div class="accordion-body">
                                 <div class="mb-3">
                                     <label for="mic-playback-gain" class="form-label">
-                                        Playback gain: <output id="mic-playback-gain-value">2.5×</output>
+                                        Playback gain: <output id="mic-playback-gain-value">0.5×</output>
                                     </label>
                                     <input type="range" class="form-range mic-setting" id="mic-playback-gain" min="0.5"
-                                        max="6" step="0.1" value="2.5">
+                                        max="6" step="0.1" value="0.5">
                                 </div>
                                 <div class="mb-3">
                                     <label for="mic-compressor-threshold" class="form-label">
-                                        Compressor threshold: <output id="mic-compressor-threshold-value">-24
+                                        Compressor threshold: <output id="mic-compressor-threshold-value">-10
                                             dB</output>
                                     </label>
                                     <input type="range" class="form-range mic-setting" id="mic-compressor-threshold"
-                                        min="-40" max="-10" step="1" value="-24">
+                                        min="-40" max="-10" step="1" value="-10">
                                 </div>
                                 <div class="mb-3">
                                     <label for="mic-compressor-ratio" class="form-label">
-                                        Compressor ratio: <output id="mic-compressor-ratio-value">3:1</output>
+                                        Compressor ratio: <output id="mic-compressor-ratio-value">1:1</output>
                                     </label>
                                     <input type="range" class="form-range mic-setting" id="mic-compressor-ratio" min="1"
-                                        max="12" step="1" value="3">
+                                        max="12" step="1" value="1">
                                 </div>
                                 <div class="mb-3">
                                     <label for="mic-compressor-release" class="form-label">
-                                        Compressor release: <output id="mic-compressor-release-value">250 ms</output>
+                                        Compressor release: <output id="mic-compressor-release-value">50 ms</output>
                                     </label>
                                     <input type="range" class="form-range mic-setting" id="mic-compressor-release"
-                                        min="0.05" max="0.8" step="0.05" value="0.25">
+                                        min="0.05" max="0.8" step="0.05" value="0.05">
                                 </div>
                                 <button type="button" class="btn btn-outline-secondary btn-sm"
                                     id="mic-settings-reset">Reset defaults</button>
@@ -224,6 +225,32 @@
                 </div>
             </div>
         </form>
+    </div>
+
+    <div id="device-log-widget" class="device-log-widget">
+        <section id="device-log-panel" class="device-log-panel" hidden aria-labelledby="device-log-title">
+            <header class="device-log-header">
+                <strong id="device-log-title">Device logs</strong>
+                <div class="d-flex align-items-center gap-2">
+                    <span id="device-log-status" class="badge text-bg-secondary" role="status">Closed</span>
+                    <button type="button" class="btn btn-sm btn-outline-secondary" id="device-log-close">
+                        Hide
+                    </button>
+                </div>
+            </header>
+            <div id="device-log-messages" class="device-log-messages" role="log" aria-live="polite"
+                aria-relevant="additions"></div>
+            <footer class="device-log-footer">
+                <small>Recent firmware logs; older entries roll off.</small>
+                <button type="button" class="btn btn-sm btn-outline-secondary" id="device-log-clear">
+                    Clear view
+                </button>
+            </footer>
+        </section>
+        <button type="button" class="btn btn-primary device-log-toggle" id="device-log-toggle" aria-expanded="false"
+            aria-controls="device-log-panel">
+            Device logs
+        </button>
     </div>
 
     <script src="/assets/js/bootstrap.bundle.min.js"></script>
