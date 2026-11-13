@@ -20,11 +20,11 @@ function setControlValue(control, value) {
 }
 
 function hide(element) {
-    element?.classList.add('hidden');
+    element?.classList.add('d-none');
 }
 
 function show(element) {
-    element?.classList.remove('hidden');
+    element?.classList.remove('d-none');
 }
 
 function setDisabled(element, disabled) {
@@ -70,7 +70,7 @@ function configureCameraFeatureVisibility() {
 }
 
 export function initCameraSettings() {
-    const cameraSliders = ['flash', 'quality', 'framesize']
+    const cameraSliders = ['flash', 'quality', 'framesize', 'fps']
         .map(id => document.getElementById(id))
         .filter(Boolean);
 

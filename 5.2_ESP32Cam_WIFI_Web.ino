@@ -4,6 +4,7 @@
 #include "esp_system.h"
 #include "freertos/semphr.h"
 #include "diagnostic_log.h"
+#include <BobbyProtocol.h>
 
 #define CAMERA_MODEL_AI_THINKER
 
@@ -75,22 +76,78 @@ enum AudioParserState : uint8_t
   AUDIO_WAIT_SYNC_2,
   AUDIO_READ_SEQUENCE,
   AUDIO_READ_SAMPLES,
-  AUDIO_READ_CRC
+  AUDIO_READ_CRC,
+  // The Arduino also sends 0xAB-framed telemetry on the same link. These
+  // states consume those packets so they never desynchronise the audio
+  // parser or get mistaken for audio samples.
+  TELEMETRY_READ_COMMAND,
+  TELEMETRY_READ_VALUE,
+  TELEMETRY_READ_END
 };
 
 AudioParserState audioParserState = AUDIO_WAIT_SYNC_1;
 size_t audioSampleIndex = 0;
 uint8_t audioCrc = 0;
+uint8_t telemetryCommand = 0;
+uint8_t telemetryValue = 0;
 
 // LCD
-const uint8_t LCD_MODE_WIFI = 1;
-const uint8_t LCD_MODE_ROBOT = 2;
-const uint8_t LCD_MODE_TEXT = 4;
+const uint8_t LCD_MODE_WIFI = BobbyProtocol::kBobbyLcdModeWifi;
+const uint8_t LCD_MODE_ROBOT = BobbyProtocol::kBobbyLcdModeRobot;
+const uint8_t LCD_MODE_TEXT = BobbyProtocol::kBobbyLcdModeText;
 
-const uint8_t APP_LCD_MODE = 31;
-const uint8_t APP_LCD_TEXT_BEGIN = 32;
-const uint8_t APP_LCD_TEXT_CHAR = 33;
-const uint8_t APP_LCD_TEXT_END = 34;
+const uint8_t APP_LCD_MODE = BobbyProtocol::kBobbyCmdLcdMode;
+const uint8_t APP_LCD_TEXT_BEGIN = BobbyProtocol::kBobbyCmdLcdTextBegin;
+const uint8_t APP_LCD_TEXT_CHAR = BobbyProtocol::kBobbyCmdLcdTextChar;
+const uint8_t APP_LCD_TEXT_END = BobbyProtocol::kBobbyCmdLcdTextEnd;
+const uint8_t APP_ULTRASONIC = BobbyProtocol::kBobbyCmdUltrasonic;
+const uint8_t APP_TOF = BobbyProtocol::kBobbyCmdToFDistance;
+
+// Latest ultrasonic distance reported by the Arduino, in cm. 255 means "no
+// echo / out of range". Guarded by a critical section because the serial
+// parser runs in the loop task while /status is served from the HTTP task.
+portMUX_TYPE telemetryMux = portMUX_INITIALIZER_UNLOCKED;
+volatile uint8_t ultrasonicDistanceCm = 255;
+volatile uint32_t ultrasonicUpdatedMillis = 0;
+
+// Latest VL53L0X time-of-flight distance, in cm. 255 means "beyond range".
+// This is the PRIMARY distance sensor: it measures reflected light, so unlike
+// the ultrasonic it never returns an ambiguous "no echo" for absorbing
+// surfaces such as the rope scratching post or a pet's fur.
+volatile uint8_t tofDistanceCm = 255;
+volatile uint32_t tofUpdatedMillis = 0;
+
+uint8_t getUltrasonicDistanceCm()
+{
+  portENTER_CRITICAL(&telemetryMux);
+  const uint8_t value = ultrasonicDistanceCm;
+  portEXIT_CRITICAL(&telemetryMux);
+  return value;
+}
+
+uint32_t getUltrasonicAgeMillis()
+{
+  portENTER_CRITICAL(&telemetryMux);
+  const uint32_t updated = ultrasonicUpdatedMillis;
+  portEXIT_CRITICAL(&telemetryMux);
+  return updated == 0 ? 0xFFFFFFFFu : (millis() - updated);
+}
+
+uint8_t getTofDistanceCm()
+{
+  portENTER_CRITICAL(&telemetryMux);
+  const uint8_t value = tofDistanceCm;
+  portEXIT_CRITICAL(&telemetryMux);
+  return value;
+}
+
+uint32_t getTofAgeMillis()
+{
+  portENTER_CRITICAL(&telemetryMux);
+  const uint32_t updated = tofUpdatedMillis;
+  portEXIT_CRITICAL(&telemetryMux);
+  return updated == 0 ? 0xFFFFFFFFu : (millis() - updated);
+}
 
 volatile uint8_t lcdDisplayMode = LCD_MODE_TEXT;
 SemaphoreHandle_t robotSerialMutex = NULL;
@@ -98,9 +155,12 @@ uint8_t lastLcdStatusMode = 0;
 char lastLcdWifiStatus[40] = "";
 uint32_t lastLcdLogSequence = 0;
 uint32_t lastLcdLogPushMillis = 0;
-uint32_t lcdTextHoldUntilMillis = 0;
+// When true, free text from the web UI owns the display until something
+// explicitly takes it back (the "logs" mode, or a mode change). Without this
+// the AI's status text vanished after a timeout and was replaced by unrelated
+// log lines, so the display looked like it had gone stale.
+bool lcdUserTextHeld = false;
 const uint32_t LCD_LOG_PUSH_INTERVAL_MS = 2000;
-const uint32_t LCD_USER_TEXT_HOLD_MS = 60000;
 
 portMUX_TYPE manualMotionMux = portMUX_INITIALIZER_UNLOCKED;
 bool manualMotionActive = false;
@@ -141,6 +201,11 @@ void serviceAdaptiveJpegQuality(uint32_t currentMillis);
 void setRequestedJpegQuality(uint8_t quality);
 void setAdaptiveJpegQualityEnabled(bool enabled);
 bool getAdaptiveJpegQualityEnabled();
+bool getWeakLinkQualityActive();
+uint8_t getUltrasonicDistanceCm();
+uint32_t getUltrasonicAgeMillis();
+uint8_t getTofDistanceCm();
+uint32_t getTofAgeMillis();
 
 void setup()
 {
@@ -252,6 +317,11 @@ void setAdaptiveJpegQualityEnabled(bool enabled)
 bool getAdaptiveJpegQualityEnabled()
 {
   return adaptiveJpegQualityEnabled;
+}
+
+bool getWeakLinkQualityActive()
+{
+  return weakLinkQualityActive;
 }
 
 void serviceAdaptiveJpegQuality(uint32_t currentMillis)
@@ -609,12 +679,15 @@ bool setLcdDisplayMode(uint8_t mode)
 
 void noteLcdUserText()
 {
-  lcdTextHoldUntilMillis = millis() + LCD_USER_TEXT_HOLD_MS;
+  // Free text owns the display until something explicitly reclaims it. The
+  // previous 60 s timeout meant an AI status line silently reverted to the
+  // log feed mid-run, which looked like the LCD had gone stale.
+  lcdUserTextHeld = true;
 }
 
 bool resumeLcdLogFeed()
 {
-  lcdTextHoldUntilMillis = 0;
+  lcdUserTextHeld = false;
   lastLcdLogSequence = 0;
   return true;
 }
@@ -632,10 +705,11 @@ void updateLcdStatus()
   }
   if (mode == LCD_MODE_TEXT)
   {
-    // Free text from the web UI wins for a while before logs resume.
-    if (lcdTextHoldUntilMillis != 0 && millis() < lcdTextHoldUntilMillis)
+    // Free text from the web UI owns the display until something explicitly
+    // reclaims it, so an AI status line persists instead of being overwritten
+    // by unrelated log lines a few seconds later.
+    if (lcdUserTextHeld)
       return;
-    lcdTextHoldUntilMillis = 0;
     if (millis() - lastLcdLogPushMillis < LCD_LOG_PUSH_INTERVAL_MS)
       return;
     uint32_t oldest = 0;
@@ -668,10 +742,21 @@ void updateLcdStatus()
   }
   if (mode == LCD_MODE_WIFI)
   {
-    String apIp = WiFi.softAPIP().toString();
-    String staIp = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "Offline";
+    // Format straight into the buffer: IPAddress::toString() would allocate a
+    // String on every pass, which fragments the heap over long runs.
     char wifiStatus[40];
-    snprintf(wifiStatus, sizeof(wifiStatus), "A%s\nS%s", apIp.c_str(), staIp.c_str());
+    if (WiFi.status() == WL_CONNECTED)
+    {
+      IPAddress staIp = WiFi.localIP();
+      snprintf(wifiStatus, sizeof(wifiStatus), "A%s\nS%d.%d.%d.%d",
+               WiFi.softAPIP().toString().c_str(),
+               staIp[0], staIp[1], staIp[2], staIp[3]);
+    }
+    else
+    {
+      snprintf(wifiStatus, sizeof(wifiStatus), "A%s\nSOffline",
+               WiFi.softAPIP().toString().c_str());
+    }
     if (strcmp(wifiStatus, lastLcdWifiStatus) != 0)
     {
       strncpy(lastLcdWifiStatus, wifiStatus, sizeof(lastLcdWifiStatus) - 1);
@@ -702,6 +787,8 @@ void receiveAudioPackets()
     case AUDIO_WAIT_SYNC_1:
       if (value == AUDIO_SYNC_1)
         audioParserState = AUDIO_WAIT_SYNC_2;
+      else if (value == BobbyProtocol::kBobbyPacketStart)
+        audioParserState = TELEMETRY_READ_COMMAND;
       break;
 
     case AUDIO_WAIT_SYNC_2:
@@ -748,6 +835,35 @@ void receiveAudioPackets()
       }
       audioParserState = AUDIO_WAIT_SYNC_1;
       break;
+
+    case TELEMETRY_READ_COMMAND:
+      telemetryCommand = value;
+      audioParserState = TELEMETRY_READ_VALUE;
+      break;
+
+    case TELEMETRY_READ_VALUE:
+      telemetryValue = value;
+      audioParserState = TELEMETRY_READ_END;
+      break;
+
+    case TELEMETRY_READ_END:
+      if (value == BobbyProtocol::kBobbyPacketEnd)
+      {
+        portENTER_CRITICAL(&telemetryMux);
+        if (telemetryCommand == APP_ULTRASONIC)
+        {
+          ultrasonicDistanceCm = telemetryValue;
+          ultrasonicUpdatedMillis = millis();
+        }
+        else if (telemetryCommand == APP_TOF)
+        {
+          tofDistanceCm = telemetryValue;
+          tofUpdatedMillis = millis();
+        }
+        portEXIT_CRITICAL(&telemetryMux);
+      }
+      audioParserState = AUDIO_WAIT_SYNC_1;
+      break;
     }
   }
 }
@@ -765,10 +881,45 @@ size_t readMicAudioSamples(uint8_t *destination, size_t maxSamples)
   return samplesRead;
 }
 
+// Read one CRLF-terminated line into a fixed buffer without heap allocation.
+// Returns false on timeout/disconnect. Overlong lines are truncated but still
+// consumed up to the newline so the parser stays in sync.
+static bool readLineNoAlloc(WiFiClient &client, char *buffer, size_t capacity)
+{
+  size_t length = 0;
+  bool sawAny = false;
+  while (client.connected() || client.available())
+  {
+    const int next = client.read();
+    if (next < 0)
+    {
+      break;
+    }
+    sawAny = true;
+    if (next == '\n')
+    {
+      break;
+    }
+    if (next == '\r')
+    {
+      continue;
+    }
+    if (length + 1 < capacity)
+    {
+      buffer[length++] = (char)next;
+    }
+  }
+  buffer[length] = '\0';
+  return sawAny;
+}
+
 void audioServerTask(void *parameter)
 {
   (void)parameter;
-  uint8_t samples[128];
+  // Larger read chunks reduce syscall overhead and let TCP coalesce fewer,
+  // bigger segments instead of a bursty trickle.
+  uint8_t samples[512];
+  char requestLine[64];
 
   for (;;)
   {
@@ -780,17 +931,27 @@ void audioServerTask(void *parameter)
     }
 
     client.setTimeout(1000);
-    String requestLine = client.readStringUntil('\n');
-    while (client.connected())
+    if (!readLineNoAlloc(client, requestLine, sizeof(requestLine)))
     {
-      String headerLine = client.readStringUntil('\n');
-      if (headerLine == "\r" || headerLine.length() == 0)
+      client.stop();
+      continue;
+    }
+    // Drain the remaining request headers.
+    char headerLine[64];
+    while (readLineNoAlloc(client, headerLine, sizeof(headerLine)))
+    {
+      if (headerLine[0] == '\0')
         break;
     }
 
-    if (requestLine.startsWith("GET /audio "))
+    if (strncmp(requestLine, "GET /audio ", 11) == 0)
     {
-      client.print("HTTP/1.1 200 OK\r\n"
+      // Respond as HTTP/1.0 on purpose. This is an unbounded stream with no
+      // Content-Length and no chunked framing, so the body ends only when the
+      // connection closes. An HTTP/1.1 client would wait forever for framing
+      // information and read zero bytes; HTTP/1.0 clients correctly read until
+      // close. A server may always answer with a lower protocol version.
+      client.print("HTTP/1.0 200 OK\r\n"
                    "Content-Type: application/octet-stream\r\n"
                    "Access-Control-Allow-Origin: *\r\n"
                    "Cache-Control: no-store\r\n"
@@ -801,7 +962,9 @@ void audioServerTask(void *parameter)
         size_t count = readMicAudioSamples(samples, sizeof(samples));
         if (count == 0)
         {
-          vTaskDelay(pdMS_TO_TICKS(2));
+          // The ring is momentarily empty. Yield briefly rather than spinning,
+          // but keep the delay short so playback does not starve.
+          vTaskDelay(pdMS_TO_TICKS(1));
           continue;
         }
         if (client.write(samples, count) != count)
@@ -810,7 +973,7 @@ void audioServerTask(void *parameter)
     }
     else
     {
-      client.print("HTTP/1.1 404 Not Found\r\n"
+      client.print("HTTP/1.0 404 Not Found\r\n"
                    "Content-Length: 0\r\n"
                    "Connection: close\r\n\r\n");
     }

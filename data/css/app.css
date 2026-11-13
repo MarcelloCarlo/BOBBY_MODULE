@@ -1,0 +1,77 @@
+/* Application layout.
+ *
+ * Everything Bootstrap 5.3 can express is done with utility classes in
+ * index.html. This file only holds what utilities cannot: the sticky feed
+ * offset, the camera image sizing, and the AI-mode lockout.
+ */
+
+/* ---------------------------------------------------------------------------
+   Sticky live feed
+   Pinned under the navbar so the camera stays visible while the user scrolls
+   down to the movement buttons on a phone.
+   --------------------------------------------------------------------------- */
+.stream-sticky {
+    position: sticky;
+    /* Navbar height, so the feed tucks directly beneath it. */
+    top: 3.5rem;
+    /* Above page content, below the navbar (1030) and the log widget (1080). */
+    z-index: 1020;
+}
+
+/* The camera image keeps its aspect ratio and never grows tall enough to
+   push the controls off screen. */
+#stream {
+    display: block;
+    width: 100%;
+    max-height: 38vh;
+    object-fit: contain;
+    background-color: #000;
+}
+
+/* ---------------------------------------------------------------------------
+   AI mode
+   --------------------------------------------------------------------------- */
+
+/* A stale ultrasonic reading is a safety signal, so it gets colour. */
+.metric-value.is-stale {
+    color: var(--bs-danger);
+}
+
+/* ---------------------------------------------------------------------------
+   Touch targets
+   Bootstrap's default button height is small for thumb use on a moving robot.
+   --------------------------------------------------------------------------- */
+.movement-pad .btn,
+.stream-toolbar .btn,
+.ai-mode-bar .btn {
+    min-height: 2.75rem;
+}
+
+@media (min-width: 992px) {
+    #stream {
+        max-height: 52vh;
+    }
+}
+
+@media (max-width: 576px) {
+    .stream-sticky {
+        top: 3.25rem;
+    }
+
+    #stream {
+        max-height: 32vh;
+    }
+
+    .movement-pad .btn {
+        min-height: 3.25rem;
+        font-size: 0.78rem;
+        padding-left: 0.25rem;
+        padding-right: 0.25rem;
+    }
+
+    .stream-toolbar .btn {
+        font-size: 0.78rem;
+        padding-left: 0.3rem;
+        padding-right: 0.3rem;
+    }
+}

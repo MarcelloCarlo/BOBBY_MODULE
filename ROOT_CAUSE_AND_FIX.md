@@ -1,5 +1,27 @@
 # ESP32-CAM Random Reboot Investigation
 
+## Current configuration (read this first)
+
+This document is a chronological investigation log, so older sections describe
+settings that are no longer in the source. The values below reflect the
+current checked-out code as of 2026-11-13:
+
+| Setting | Current value | Where |
+|---|---|---|
+| Wi-Fi roaming scans | **enabled** (`wifiRoamingEnabled = true`) | `5.2_ESP32Cam_WIFI_Web.ino` |
+| Radio TX power | **`WIFI_POWER_19_5dBm`** | `CameraWebServer.cpp` |
+| Flash LED owner | **Arduino** (`useArduinoLED = true`), D10 via `AB 23 <val> FF` | `5.2_ESP32Cam_WIFI_Web.ino`, `ArduinoCombo.ino` |
+| Flash duty cap | **none** (full 0-255 accepted) | `control_handlers.cpp` |
+| Stream frame rate | **capped, default 15 FPS** (1-30) | `app_httpd_internal.h` |
+| Adaptive JPEG quality | **enabled by default**, weak profile at RSSI <= -78 dBm | `5.2_ESP32Cam_WIFI_Web.ino` |
+| Ultrasonic telemetry | **10 Hz**, `AB 24 <cm> FF` from Arduino, exposed as `ultrasonicCm` | `ArduinoCombo.ino`, `5.2_ESP32Cam_WIFI_Web.ino` |
+| Antenna | **external U.FL** (SMD jumper moved); best observed RSSI ~-41 dBm | hardware |
+
+`/status` reports `autoquality` (feature enabled), `weakLinkQuality` (weak
+profile currently engaged), and `ultrasonicCm` / `ultrasonicAgeMs` (latest
+distance in cm, and how long ago it was measured) so the adaptive behavior and
+sensor state can be observed live.
+
 ## Current conclusion
 
 Some observed resets reported `resetReason: 9`, which ESP-IDF 5.1 defines as
@@ -165,8 +187,15 @@ headroom.
 - Serial is initialized before the startup banner. The banner has one call in
   `setup()` and prints once per boot. An unexpected reboot will also print it
   once again, preserving evidence of that reboot.
-- Wi-Fi roaming scans are disabled in the currently deployed test build.
-  Normal reconnect attempts remain enabled.
+- Wi-Fi roaming scans were disabled during the earlier brownout
+  investigation. **The current checked-out source has
+  `wifiRoamingEnabled = true`** in `5.2_ESP32Cam_WIFI_Web.ino`; normal
+  reconnect attempts remain enabled as well. Re-read that constant before
+  interpreting any older test result below.
+- Radio TX power was reduced to `WIFI_POWER_11dBm` as a diagnostic load
+  reduction. **The current checked-out source has
+  `staTxPower = WIFI_POWER_19_5dBm`** in `CameraWebServer.cpp`. Higher TX
+  power increases current demand, which matters for the brownout work.
 - The stream handler logs stream connections and disconnections to the
   diagnostic log ring, so a hung stream worker is visible in `/logs`.
 
@@ -263,12 +292,13 @@ settings, while the integrated sketch adds Wi-Fi roaming, an audio task/UART
 parser, and LittleFS-backed UI assets. These are isolation candidates, not
 confirmed causes.
 
-The current roaming-off run had strong RSSI, so it did not test the original
+The roaming-off run had strong RSSI, so it did not test the original
 weak-signal scan condition and cannot establish that roaming caused the
-historical resets. The audio service and LittleFS asset path remain enabled;
-neither was isolated in the latest run. Prior camera configuration is not an
-obvious differentiator: both sketches use explicit SCCB pins and the same
-initialization pattern.
+historical resets. Note that the current source has roaming enabled again, so
+that run no longer describes the deployed configuration. The audio service and
+LittleFS asset path remain enabled; neither was isolated in the latest run.
+Prior camera configuration is not an obvious differentiator: both sketches use
+explicit SCCB pins and the same initialization pattern.
 
 To establish a fix:
 

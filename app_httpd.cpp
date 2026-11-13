@@ -10,6 +10,8 @@
 #include "diagnostic_log.h"
 #include <errno.h>
 #include <stdlib.h>
+#include <BobbyProtocol.h>
+#include "app_httpd_internal.h"
 
 extern int gpLed;
 extern const bool useArduinoLED;
@@ -21,63 +23,14 @@ extern uint32_t getFirmwareBootCount();
 extern uint32_t getFirmwareResetReason();
 extern void noteLcdUserText();
 extern bool resumeLcdLogFeed();
-extern void setRequestedJpegQuality(uint8_t quality);
-extern void setAdaptiveJpegQualityEnabled(bool enabled);
-extern bool getAdaptiveJpegQualityEnabled();
 
-// Soft-start ramp for the flash LED: stepping from low to high duty in one
-// jump causes a fast current step on the shared supply rail, which has been
-// associated with brownout resets while the camera is streaming.
-constexpr int kFlashRampStep = 16;
-constexpr int kFlashRampDelayMs = 4;
-constexpr int kMaxJpegQuality = 63;  // matches the web UI slider range
-
-static int lcdHexDigit(char character) {
-  if (character >= '0' && character <= '9')
-    return character - '0';
-  if (character >= 'A' && character <= 'F')
-    return character - 'A' + 10;
-  if (character >= 'a' && character <= 'f')
-    return character - 'a' + 10;
-  return -1;
-}
-
-static void decodeLcdQueryValue(char *value) {
-  char *read = value;
-  char *write = value;
-  while (*read) {
-    if (*read == '+') {
-      *write++ = ' ';
-      read++;
-    } else if (read[0] == '%' && lcdHexDigit(read[1]) >= 0 && lcdHexDigit(read[2]) >= 0) {
-      *write++ = (char)((lcdHexDigit(read[1]) << 4) | lcdHexDigit(read[2]));
-      read += 3;
-    } else {
-      *write++ = *read++;
-    }
-  }
-  *write = '\0';
-}
-const int Forward = 163;
-const int Backward = 92;
-const int Turn_Left = 106;
-const int Turn_Right = 149;
-const int Top_Left = 34;
-const int Bottom_Left = 72;
-const int Top_Right = 129;
-const int Bottom_Right = 20;
-const int Stop = 0;
-const int Contrarotate = 83;
-const int Clockwise = 172;
-const int Model1 = 25;
-const int Model2 = 26;
-const int Model3 = 27;
-const int Model4 = 28;
-const int Speed = 29;
-const int Servo = 30;
-const int MotorLeft = 230;
-const int MotorRight = 231;
-const int App_Flash = 35;
+// Stream pacing. The camera can produce frames far faster than the Wi-Fi link
+// can carry them, and every extra frame costs CPU, airtime, and supply
+// current. Capping the rate is the largest single power reduction available
+// and directly reduces the coincident-peak load that triggers brownouts.
+// The limits and the /control handler live in app_httpd_internal.h and
+// control_handlers.cpp.
+volatile uint8_t streamTargetFps = kDefaultStreamFps;
 
 typedef struct
 {
@@ -120,57 +73,20 @@ static esp_err_t capture_handler(httpd_req_t *req) {
   httpd_resp_set_type(req, "image/jpeg");
   httpd_resp_set_hdr(req, "Content-Disposition", "inline; filename=capture.jpg");
 
-  size_t out_len, out_width, out_height;
-  uint8_t *out_buf;
-  bool s;
-  {
-    size_t fb_len = 0;
-    if (fb->format == PIXFORMAT_JPEG) {
-      fb_len = fb->len;
-      res = httpd_resp_send(req, (const char *)fb->buf, fb->len);
-    } else {
-      jpg_chunking_t jchunk = { req, 0 };
-      res = frame2jpg_cb(fb, 80, jpg_encode_stream, &jchunk) ? ESP_OK : ESP_FAIL;
-      httpd_resp_send_chunk(req, NULL, 0);
-      fb_len = jchunk.len;
-    }
-    esp_camera_fb_return(fb);
-    int64_t fr_end = esp_timer_get_time();
-    bobbyLogf("JPG: %uB %ums", (uint32_t)(fb_len), (uint32_t)((fr_end - fr_start) / 1000));
-    return res;
+  size_t fb_len = 0;
+  if (fb->format == PIXFORMAT_JPEG) {
+    fb_len = fb->len;
+    res = httpd_resp_send(req, (const char *)fb->buf, fb->len);
+  } else {
+    jpg_chunking_t jchunk = { req, 0 };
+    res = frame2jpg_cb(fb, 80, jpg_encode_stream, &jchunk) ? ESP_OK : ESP_FAIL;
+    httpd_resp_send_chunk(req, NULL, 0);
+    fb_len = jchunk.len;
   }
-
-  bool image_matrix = fmt2rgb888(fb->buf, fb->len, fb->format, out_buf);
-  if (!image_matrix) {
-    esp_camera_fb_return(fb);
-    bobbyLog("dl_matrix3du_alloc failed");
-    httpd_resp_send_500(req);
-    return ESP_FAIL;
-  }
-
-  out_len = fb->width * fb->height * 3;
-  out_width = fb->width;
-  out_height = fb->height;
-  out_buf = (uint8_t *)malloc(out_len);
-
-  s = fmt2rgb888(fb->buf, fb->len, fb->format, out_buf);
   esp_camera_fb_return(fb);
-  if (!s) {
-    free(out_buf);
-    bobbyLog("to rgb888 failed");
-    httpd_resp_send_500(req);
-    return ESP_FAIL;
-  }
-
-  jpg_chunking_t jchunk = { req, 0 };
-  s = fmt2jpg_cb(out_buf, out_len, out_width, out_height, PIXFORMAT_RGB888, 90, jpg_encode_stream, &jchunk);
-  free(out_buf);
-  if (!s) {
-    bobbyLog("JPEG compression failed");
-    return ESP_FAIL;
-  }
 
   int64_t fr_end = esp_timer_get_time();
+  bobbyLogf("JPG: %uB %ums", (uint32_t)(fb_len), (uint32_t)((fr_end - fr_start) / 1000));
   return res;
 }
 
@@ -179,15 +95,9 @@ static esp_err_t stream_handler(httpd_req_t *req) {
   esp_err_t res = ESP_OK;
   size_t _jpg_buf_len = 0;
   uint8_t *_jpg_buf = NULL;
-  char *part_buf[64];
-
-  static int64_t last_frame = 0;
-  if (!last_frame) {
-    last_frame = esp_timer_get_time();
-  }
+  char part_buf[64];
 
   uint32_t framesServed = 0;
-  int64_t streamStartUs = esp_timer_get_time();
   bobbyLog("Stream client connected");
 
   res = httpd_resp_set_type(req, _STREAM_CONTENT_TYPE);
@@ -198,7 +108,24 @@ static esp_err_t stream_handler(httpd_req_t *req) {
   httpd_resp_set_hdr(req, "Pragma", "no-cache");
   httpd_resp_set_hdr(req, "Expires", "0");
 
+  const int64_t frameIntervalUs = 1000000LL / (streamTargetFps > 0 ? streamTargetFps : 1);
+  int64_t nextFrameUs = esp_timer_get_time();
+
   while (true) {
+    // Pace the stream instead of capturing back-to-back.
+    const int64_t nowUs = esp_timer_get_time();
+    if (nowUs < nextFrameUs) {
+      TickType_t waitTicks = pdMS_TO_TICKS((uint32_t)((nextFrameUs - nowUs + 999) / 1000));
+      if (waitTicks == 0) {
+        waitTicks = 1;
+      }
+      vTaskDelay(waitTicks);
+    }
+    nextFrameUs += frameIntervalUs;
+    if (nextFrameUs < esp_timer_get_time()) {
+      nextFrameUs = esp_timer_get_time();
+    }
+
     fb = esp_camera_fb_get();
     if (!fb) {
       bobbyLog("Camera capture failed");
@@ -241,323 +168,12 @@ static esp_err_t stream_handler(httpd_req_t *req) {
       break;
     }
     framesServed++;
-    /*int64_t fr_end = esp_timer_get_time();
-        int64_t frame_time = fr_end - last_frame;
-        last_frame = fr_end;
-        frame_time /= 1000;
-        Serial.printf("MJPG: %uB %ums (%.1ffps)\r\n",
-            (uint32_t)(_jpg_buf_len),
-            (uint32_t)frame_time, 1000.0 / (uint32_t)frame_time
-        );*/
   }
 
   bobbyLogf("Stream ended after %lu frames (res=%d)",
             (unsigned long)framesServed,
             (int)res);
-  last_frame = 0;
   return res;
-}
-
-enum state {
-  fwd,
-  rev,
-  stp
-};
-state actstate = stp;
-
-static esp_err_t cmd_handler(httpd_req_t *req) {
-  char *buf;
-  byte txdata[4] = { 0xAB, 0, 0, 0xFF };
-  size_t buf_len;
-  char variable[32] = {
-    0,
-  };
-  char value[128] = {
-    0,
-  };
-
-  buf_len = httpd_req_get_url_query_len(req) + 1;
-  if (buf_len > 1) {
-    buf = (char *)malloc(buf_len);
-    if (!buf) {
-      httpd_resp_send_500(req);
-      return ESP_FAIL;
-    }
-    if (httpd_req_get_url_query_str(req, buf, buf_len) == ESP_OK) {
-      if (httpd_query_key_value(buf, "var", variable, sizeof(variable)) == ESP_OK && httpd_query_key_value(buf, "val", value, sizeof(value)) == ESP_OK) {
-      } else {
-        free(buf);
-        httpd_resp_send_404(req);
-        return ESP_FAIL;
-      }
-    } else {
-      free(buf);
-      httpd_resp_send_404(req);
-      return ESP_FAIL;
-    }
-    free(buf);
-  } else {
-    httpd_resp_send_404(req);
-    return ESP_FAIL;
-  }
-
-  int val = atoi(value);
-  sensor_t *s = esp_camera_sensor_get();
-  int res = 0;
-  // Serial.println(variable);
-  if (!strcmp(variable, "lcd")) {
-    if (!strcmp(value, "wifi"))
-      res = setLcdDisplayMode(1) ? 0 : -1;
-    else if (!strcmp(value, "mode"))
-      res = setLcdDisplayMode(2) ? 0 : -1;
-    else if (!strcmp(value, "text"))
-      res = setLcdDisplayMode(4) ? 0 : -1;
-    else if (!strcmp(value, "logs"))
-      res = (setLcdDisplayMode(4) && resumeLcdLogFeed()) ? 0 : -1;
-    else
-      res = -1;
-  } else if (!strcmp(variable, "lcdtext")) {
-    decodeLcdQueryValue(value);
-    if (strlen(value) > 32)
-      res = -1;
-    else {
-      char lcdText[33];
-      size_t textLength = strlen(value);
-      for (size_t i = 0; i < textLength; i++) {
-        char character = value[i];
-        lcdText[i] = (character >= 32 && character <= 126) ? character : ' ';
-      }
-      lcdText[textLength] = '\0';
-      if (!setLcdDisplayMode(4) || !sendLcdText(lcdText))
-        res = -1;
-      else
-        noteLcdUserText();
-    }
-  } else if (!strcmp(variable, "framesize")) {
-    if (val < 0)
-      val = 0;
-    else if (val > (int)FRAMESIZE_UXGA)
-      val = (int)FRAMESIZE_UXGA;
-    bobbyLogf("Camera frame size set to %d.", val);
-    if (s->pixformat == PIXFORMAT_JPEG)
-      res = s->set_framesize(s, (framesize_t)val);
-  } else if (!strcmp(variable, "autoquality")) {
-    if (!strcmp(value, "1"))
-      setAdaptiveJpegQualityEnabled(true);
-    else if (!strcmp(value, "0"))
-      setAdaptiveJpegQualityEnabled(false);
-    else
-      res = -1;
-  } else if (!strcmp(variable, "quality")) {
-    if (val < 0)
-      val = 0;
-    else if (val > kMaxJpegQuality)
-      val = kMaxJpegQuality;
-    bobbyLogf("Requested camera JPEG quality set to %d.", val);
-    setRequestedJpegQuality((uint8_t)val);
-  }
-  // Remote Control Car
-  // Don't use channel 1 and channel 2
-  else if (!strcmp(variable, "flash")) {
-    if (val < 0)
-      val = 0;
-    else if (val > 255)
-      val = 255;
-    if (useArduinoLED) {
-      // The Arduino drives the flash LED from its own 5 V rail; relay the
-      // brightness over the robot serial link instead of driving the local
-      // LED, which browns out the ESP32 supply above ~100/255.
-      txdata[1] = App_Flash;
-      txdata[2] = val;
-      sendRobotPacket(txdata, 4);
-    } else {
-      // Ramp up in small steps to soften the current step on the supply rail;
-      // turning the LED down can stay immediate.
-      int currentDuty = (int)ledcRead(gpLed);
-      while (currentDuty < val) {
-        currentDuty = (val - currentDuty > kFlashRampStep) ? currentDuty + kFlashRampStep : val;
-        ledcWrite(gpLed, currentDuty);
-        delay(kFlashRampDelayMs);
-      }
-      ledcWrite(gpLed, val);
-    }
-    bobbyLogf("Flash LED set to %d.", val);
-  } else if (!strcmp(variable, "speed")) {
-    if (val > 255)
-      val = 255;
-    else if (val < 0)
-      val = 0;
-    txdata[1] = Speed;
-    txdata[2] = val;
-    sendRobotPacket(txdata, 4);
-  } else if (!strcmp(variable, "servo")) {
-    if (val > 180)
-      val = 180;
-    else if (val < 0)
-      val = 0;
-    // ledcWrite(8,10*val);
-    txdata[1] = Servo;
-    txdata[2] = val;
-    sendRobotPacket(txdata, 4);
-  } else if (!strcmp(variable, "model")) {
-    txdata[2] = 0;
-    if (val == 2) {
-      setManualMotionLease(false);
-      txdata[1] = Model2;
-      sendRobotPacket(txdata, 4);
-    }
-    if (val == 3) {
-      setManualMotionLease(false);
-      txdata[1] = Model3;
-      sendRobotPacket(txdata, 4);
-    }
-    if (val == 4) {
-      setManualMotionLease(false);
-      txdata[1] = Model4;
-      sendRobotPacket(txdata, 4);
-    }
-  } else if (!strcmp(variable, "car")) {
-    if (val == 3 || val == 11) {
-      setManualMotionLease(false);
-    } else if ((val >= 1 && val <= 10) || val == 15) {
-      setManualMotionLease(true);
-    }
-    txdata[1] = Model1;
-    if (val == 1) {
-      txdata[2] = Forward;
-      sendRobotPacket(txdata, 4);
-      // Serial.println("Go");
-      // httpd_resp_set_type(req, "text/html");
-      // return httpd_resp_send(req, "OK", 2);
-    } else if (val == 2) {
-      txdata[2] = Turn_Right;
-      sendRobotPacket(txdata, 4);
-      // Serial.println("Right");
-      // httpd_resp_set_type(req, "text/html");
-      // return httpd_resp_send(req, "OK", 2);
-    } else if (val == 3) {
-      txdata[2] = Stop;
-      sendRobotPacket(txdata, 4);
-      // Serial.println("Stop");
-      actstate = stp;
-      // httpd_resp_set_type(req, "text/html");
-      // return httpd_resp_send(req, "OK", 2);
-    } else if (val == 4) {
-      txdata[2] = Turn_Left;
-      sendRobotPacket(txdata, 4);
-      // Serial.println("Left");
-      // httpd_resp_set_type(req, "text/html");
-      // return httpd_resp_send(req, "OK", 2);
-    } else if (val == 5) {
-      txdata[2] = Backward;
-      sendRobotPacket(txdata, 4);
-      // Serial.println("Back");
-      actstate = rev;
-      // httpd_resp_set_type(req, "text/html");
-      // return httpd_resp_send(req, "OK", 2);
-    } else if (val == 6) {
-      txdata[2] = Top_Left;
-      sendRobotPacket(txdata, 4);
-      // Serial.println("Back");
-      // httpd_resp_set_type(req, "text/html");
-      // return httpd_resp_send(req, "OK", 2);
-    } else if (val == 7) {
-      txdata[2] = Top_Right;
-      sendRobotPacket(txdata, 4);
-      // Serial.println("Back");
-      // httpd_resp_set_type(req, "text/html");
-      // return httpd_resp_send(req, "OK", 2);
-    } else if (val == 8) {
-      txdata[2] = Bottom_Left;
-      sendRobotPacket(txdata, 4);
-      // Serial.println("Back");
-      // httpd_resp_set_type(req, "text/html");
-      // return httpd_resp_send(req, "OK", 2);
-    } else if (val == 9) {
-      txdata[2] = Bottom_Right;
-      sendRobotPacket(txdata, 4);
-      // Serial.println("Back");
-      // httpd_resp_set_type(req, "text/html");
-      // return httpd_resp_send(req, "OK", 2);
-    } else if (val == 10) {
-      txdata[2] = Clockwise;
-      sendRobotPacket(txdata, 4);
-      // Serial.println("Back");
-      // httpd_resp_set_type(req, "text/html");
-      // return httpd_resp_send(req, "OK", 2);
-    } else if (val == 11) {
-      txdata[2] = Model1;
-      sendRobotPacket(txdata, 4);
-      // Serial.println("Back");
-      // httpd_resp_set_type(req, "text/html");
-      // return httpd_resp_send(req, "OK", 2);
-    } else if (val == 12) {
-      txdata[2] = Model2;
-      sendRobotPacket(txdata, 4);
-      // Serial.println("Back");
-      // httpd_resp_set_type(req, "text/html");
-      // return httpd_resp_send(req, "OK", 2);
-    } else if (val == 13) {
-      txdata[2] = Model3;
-      sendRobotPacket(txdata, 4);
-      // Serial.println("Back");
-      // httpd_resp_set_type(req, "text/html");
-      // return httpd_resp_send(req, "OK", 2);
-    } else if (val == 14) {
-      txdata[2] = Model4;
-      sendRobotPacket(txdata, 4);
-      // Serial.println("Back");
-      // httpd_resp_set_type(req, "text/html");
-      // return httpd_resp_send(req, "OK", 2);
-    } else if (val == 15) {
-      txdata[2] = Contrarotate;
-      sendRobotPacket(txdata, 4);
-      // Serial.println("Back");
-      // httpd_resp_set_type(req, "text/html");
-      // return httpd_resp_send(req, "OK", 2);
-    }
-  } else {
-    bobbyLogf("Rejected unknown control variable: %s", variable);
-    res = -1;
-  }
-
-  if (res) {
-    return httpd_resp_send_500(req);
-  }
-
-  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-  return httpd_resp_send(req, NULL, 0);
-}
-
-static esp_err_t status_handler(httpd_req_t *req) {
-  char json_response[256];
-
-  sensor_t *s = esp_camera_sensor_get();
-  bool wifiConnected = WiFi.status() == WL_CONNECTED;
-  char *p = json_response;
-  *p++ = '{';
-
-  p += sprintf(p, "\"framesize\":%u,", s->status.framesize);
-  p += sprintf(p, "\"quality\":%u,", s->status.quality);
-  p += sprintf(p, "\"autoquality\":%s,", getAdaptiveJpegQualityEnabled() ? "true" : "false");
-  p += sprintf(p, "\"wifiConnected\":%s,\"rssi\":", wifiConnected ? "true" : "false");
-  if (wifiConnected) {
-    p += sprintf(p, "%d", WiFi.RSSI());
-  } else {
-    p += sprintf(p, "null");
-  }
-  p += sprintf(p, ",\"bootCount\":%lu,\"resetReason\":%lu,\"uptimeMs\":%lu",
-               (unsigned long)getFirmwareBootCount(),
-               (unsigned long)getFirmwareResetReason(),
-               (unsigned long)millis());
-  p += sprintf(p, ",\"channel\":%d,\"txPower\":%d",
-               (int)WiFi.channel(), (int)WiFi.getTxPower());
-  *p++ = '}';
-  *p++ = 0;
-  httpd_resp_set_type(req, "application/json");
-  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-  return httpd_resp_send(req, json_response, strlen(json_response));
 }
 
 static bool parseLogCursor(httpd_req_t *req, uint32_t *cursor) {
@@ -662,370 +278,6 @@ static esp_err_t logs_handler(httpd_req_t *req) {
 
   return httpd_resp_send_chunk(req, NULL, 0);
 }
-
-// static const char PROGMEM INDEX_HTML[] = R"rawliteral(
-// <!doctype html>
-// <html>
-
-// <head>
-//     <meta charset="utf-8">
-//     <meta name="viewport" content="width=device-width,initial-scale=1">
-//     <title>RBOT CONSOLE CONTROL</title>
-//     <style>
-//         * {
-//             padding: 0;
-//             margin: 0;
-//             font-family: monospace;
-//         }
-
-//         * {
-//             -webkit-touch-callout: none;
-//             -webkit-user-select: none;
-//             -khtml-user-select: none;
-//             -moz-user-select: none;
-//             -ms-user-select: none;
-//             user-select: none;
-//         }
-
-//         canvas {
-//             margin: auto;
-//             display: block;
-
-//         }
-
-//         .tITULO {
-//             text-align: center;
-//             color: rgb(97, 97, 97);
-
-//         }
-
-//         .LINK {
-//             color: red;
-//             width: 60px;
-//             margin: auto;
-//             display: block;
-//             font-size: 14px;
-//         }
-
-//         .cont_stream {
-//             width: 90%;
-//             max-width: 700px;
-
-//             border: 1px solid red;
-//             margin: auto;
-//             display: block;
-//         }
-
-//         .cont_flex {
-//             margin: 20px auto 20px;
-//             width: 90%;
-//             max-width: 400px;
-//             display: flex;
-//             flex-wrap: wrap;
-//             justify-content: space-around;
-//         }
-
-//         .cont_flex_threebuttom {
-//             margin: 20px auto 20px;
-//             width: 70%;
-//             max-width: 400px;
-//             display: flex;
-//             flex-wrap: wrap;
-//             justify-content: space-around;
-//         }
-
-//         .cont_flex_stream {
-//             margin: 20px auto 20px;
-//             width: 70%;
-//             max-width: 400px;
-//             display: flex;
-//             flex-wrap: wrap;
-//             justify-content: space-around;
-//         }
-
-//         .cont_flex_model {
-//             margin: 20px auto 20px;
-//             width: 78%;
-//             max-width: 400px;
-//             display: flex;
-//             flex-wrap: wrap;
-//             justify-content: space-around;
-//         }
-
-//         .cont_flex_twobuttom {
-//             margin: 20px auto 20px;
-//             width: 93%;
-//             max-width: 400px;
-//             display: flex;
-//             flex-wrap: wrap;
-//             justify-content: space-around;
-//         }
-
-//         .cont_flex button {
-//             width: 70px;
-//             height: 30px;
-//             border: none;
-//             background-color: red;
-//             border-radius: 10px;
-//             color: white;
-//         }
-
-//         .cont_flex_stream button {
-//             width: 70px;
-//             height: 30px;
-//             border: none;
-//             background-color: green;
-//             border-radius: 10px;
-//             color: white;
-//         }
-
-//         .cont_flex_model button {
-//             width: 100px;
-//             height: 30px;
-//             border: none;
-//             background-color: yellow;
-//             border-radius: 10px;
-//             color: black;
-//         }
-
-//         .cont_flex_threebuttom button {
-//             width: 70px;
-//             height: 30px;
-//             border: none;
-//             background-color: red;
-//             border-radius: 10px;
-//             color: white;
-//         }
-
-//         .cont_flex_twobuttom button {
-//             width: 70px;
-//             height: 30px;
-//             border: none;
-//             background-color: red;
-//             border-radius: 10px;
-//             color: white;
-//         }
-
-//         .cont_flex button:active {
-//             background-color: blue;
-//         }
-
-//         .cont_flex_twobuttom button:active {
-//             background-color: blue;
-//         }
-
-//         .cont_flex_threebuttom button:active {
-//             background-color: blue;
-//         }
-
-//         .cont_flex_model button:active {
-//             background-color: blue;
-//         }
-
-//         input {
-//             -webkit-user-select: auto;
-//         }
-
-//         input[type=range] {
-//             -webkit-appearance: none;
-//             width: 300px;
-//             height: 25px;
-//             background: #cecece;
-//             cursor: pointer;
-//             margin: 0
-//         }
-
-//         input[type=range]:focus {
-//             outline: 0
-//         }
-
-//         input[type=range]::-webkit-slider-runnable-track {
-//             width: 100%;
-//             height: 2px;
-//             cursor: pointer;
-//             background: #EFEFEF;
-//             border-radius: 0;
-//             border: 0 solid #EFEFEF
-//         }
-
-//         input[type=range]::-webkit-slider-thumb {
-//             border: 1px solid rgba(0, 0, 30, 0);
-//             height: 22px;
-//             width: 22px;
-//             border-radius: 50px;
-//             background: #ff3034;
-//             cursor: pointer;
-//             -webkit-appearance: none;
-//             margin-top: -10px
-//         }
-//     </style>
-// </head>
-
-// <body>
-
-//     <!--  <canvas id="canvas" width="200" height="90"></canvas>  -->
-//     <h1 class="tITULO">RBOT CONSOLE CONTROL</h1>
-
-//     <img id="stream" src="" class="cont_stream">
-
-//     <div class="cont_flex_stream">
-//         <button type="button" id="toggle-stream">Open Camera</button>
-//         <button type="button" id="get-still">Freeze Camera</button>
-//         <button type="button" id="close-stream">Stop Camera</button>
-//     </div>
-
-//     <!--
-//         <div class="cont_flex"><div><input type="checkbox" style="margin-right: 5px;" id="nostop" onclick="var noStop=0;if (this.checked) noStop=1;fetch(document.location.origin+'/control?var=nostop&val='+noStop);">No Stop</div></div>
-//         -->
-
-//     <div class="cont_flex_threebuttom">
-//         <button type="button" id="leftup" ontouchstart="fetch(document.location.origin+'/control?var=car&val=6');"
-//             ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
-//             onmousedown="fetch(document.location.origin+'/control?var=car&val=6');"
-//             onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Left Up</button>
-
-//         <button type="button" id="forward" ontouchstart="fetch(document.location.origin+'/control?var=car&val=1');"
-//             ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
-//             onmousedown="fetch(document.location.origin+'/control?var=car&val=1');"
-//             onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Forward</button>
-
-//         <button type="button" id="rightup" ontouchstart="fetch(document.location.origin+'/control?var=car&val=7');"
-//             ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
-//             onmousedown="fetch(document.location.origin+'/control?var=car&val=7');"
-//             onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Right Up</button>
-//     </div>
-
-//     <div class="cont_flex_twobuttom">
-//         <button type="button" id="turnleft" ontouchstart="fetch(document.location.origin+'/control?var=car&val=4');"
-//             ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
-//             onmousedown="fetch(document.location.origin+'/control?var=car&val=4');"
-//             onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Side Left</button>
-
-//         <!--    <button type="button" id="Stop" ontouchstart="fetch(document.location.origin+'/control?var=car&val=3');">Stop</button>    -->
-
-//         <button type="button" id="turnright" ontouchstart="fetch(document.location.origin+'/control?var=car&val=2');"
-//             ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
-//             onmousedown="fetch(document.location.origin+'/control?var=car&val=2');"
-//             onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Side Right</button>
-//     </div>
-
-//     <div class="cont_flex_threebuttom">
-//         <button type="button" id="leftdown" ontouchstart="fetch(document.location.origin+'/control?var=car&val=8');"
-//             ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
-//             onmousedown="fetch(document.location.origin+'/control?var=car&val=8');"
-//             onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Left Down</button>
-
-//         <button type="button" id="backward" ontouchstart="fetch(document.location.origin+'/control?var=car&val=5');"
-//             ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
-//             onmousedown="fetch(document.location.origin+'/control?var=car&val=5');"
-//             onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Backward</button>
-
-//         <button type="button" id="rightdown" ontouchstart="fetch(document.location.origin+'/control?var=car&val=9');"
-//             ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
-//             onmousedown="fetch(document.location.origin+'/control?var=car&val=9');"
-//             onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Right Down</button>
-//     </div>
-
-//     <div class="cont_flex_twobuttom">
-//         <button type="button" id="Contrarotate"
-//             ontouchstart="fetch(document.location.origin+'/control?var=car&val=15');"
-//             ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
-//             onmousedown="fetch(document.location.origin+'/control?var=car&val=15');"
-//             onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Turn Left</button>
-
-//         <button type="button" id="clockwise" ontouchstart="fetch(document.location.origin+'/control?var=car&val=10');"
-//             ontouchend="fetch(document.location.origin+'/control?var=car&val=3');"
-//             onmousedown="fetch(document.location.origin+'/control?var=car&val=10');"
-//             onmouseup="fetch(document.location.origin+'/control?var=car&val=3');">Turn Right</button>
-//     </div>
-
-//     <div class="cont_flex_model">
-//         <button type="button" id="model1" onmousedown="fetch(document.location.origin+'/control?var=car&val=11');">Free
-//             Control</button>
-//         <button type="button" id="model2"
-//             onmousedown="fetch(document.location.origin+'/control?var=model&val=2');">Obstacle Avoidance</button>
-//     </div>
-
-//     <div class="cont_flex_model">
-//         <button type="button" id="model3"
-//             onmousedown="fetch(document.location.origin+'/control?var=model&val=3');">Object Following</button>
-//         <button type="button" id="model4" onmousedown="fetch(document.location.origin+'/control?var=model&val=4');">Line
-//             Tracing</button>
-//     </div>
-
-//     <div class="cont_flex">
-//         <div style="display: flex;align-items: center;">Servo <input type="range" id="servo" min="0" max="180"
-//                 value="90"
-//                 onchange="try{fetch(document.location.origin+'/control?var=servo&val='+this.value);}catch(e){}"></div>
-//     </div>
-
-//     <div class="cont_flex">
-//         <div style="display: flex;align-items: center;">Speed <input type="range" id="speed" min="150" max="255"
-//                 value="220"
-//                 onchange="try{fetch(document.location.origin+'/control?var=speed&val='+this.value);}catch(e){}"></div>
-//     </div>
-//     <div class="cont_flex">
-//         <div style="display: flex;align-items: center;">LED <input type="range" id="flash" min="0" max="255" value="0"
-//                 onchange="try{fetch(document.location.origin+'/control?var=flash&val='+this.value);}catch(e){}"></div>
-//     </div>
-
-//     <div class="cont_flex">
-//         <div style="display: flex;align-items: center;">Qual. <input type="range" id="quality" min="10" max="63"
-//                 value="10"
-//                 onchange="try{fetch(document.location.origin+'/control?var=quality&val='+this.value);}catch(e){}"></div>
-//     </div>
-//     <div class="cont_flex">
-//         <div style="display: flex;align-items: center;">Frame S. <input type="range" id="framesize" min="0" max="10"
-//                 value="8"
-//                 onchange="try{fetch(document.location.origin+'/control?var=framesize&val='+this.value);}catch(e){}">
-//         </div>
-//     </div>
-
-//     <script>
-//         window.onload = function () {
-//             var canvas = document.getElementById("canvas");
-//             var ctx = canvas.getContext("2d");
-
-//             ctx.fillStyle = "rgb(255,0,0)";
-//             ctx.fillRect(73, 25, 60, 35);
-//             ctx.clearRect(78, 30, 50, 25);
-
-//             ctx.fillRect(93, 20, 20, 5);
-//             ctx.fillRect(68, 35, 5, 15);
-//             ctx.fillRect(133, 35, 5, 15);
-
-//             ctx.beginPath();
-//             ctx.arc(92, 42, 6, 0, 2 * Math.PI, true);
-//             ctx.fill();
-
-//             ctx.beginPath();
-//             ctx.arc(117, 42, 6, 0, 2 * Math.PI, true);
-//             ctx.fill();
-
-//             ctx.beginPath();
-//             ctx.arc(104, 100, 35, 0, Math.PI, true);
-//             ctx.fill();
-
-//             ctx.clearRect(50, 85, 100, 20);
-
-//         }
-
-//         document.addEventListener(
-//             'DOMContentLoaded', function () {
-//                 function b(B) { let C; switch (B.type) { case 'checkbox': C = B.checked ? 1 : 0; break; case 'range': case 'select-one': C = B.value; break; case 'button': case 'submit': C = '1'; break; default: return; }const D = `${c}/control?var=${B.id}&val=${C}`; fetch(D).then(E => { console.log(`request to ${D} finished, status: ${E.status}`) }) } var c = document.location.origin; const e = B => { B.classList.add('hidden') }, f = B => { B.classList.remove('hidden') }, g = B => { B.classList.add('disabled'), B.disabled = !0 }, h = B => { B.classList.remove('disabled'), B.disabled = !1 }, i = (B, C, D) => { D = !(null != D) || D; let E; 'checkbox' === B.type ? (E = B.checked, C = !!C, B.checked = C) : (E = B.value, B.value = C), D && E !== C ? b(B) : !D && ('aec' === B.id ? C ? e(v) : f(v) : 'agc' === B.id ? C ? (f(t), e(s)) : (e(t), f(s)) : 'awb_gain' === B.id ? C ? f(x) : e(x) : 'face_recognize' === B.id && (C ? h(n) : g(n))) }; document.querySelectorAll('.close').forEach(B => { B.onclick = () => { e(B.parentNode) } }), fetch(`${c}/status`).then(function (B) { return B.json() }).then(function (B) { document.querySelectorAll('.default-action').forEach(C => { i(C, B[C.id], !1) }) }); const j = document.getElementById('stream'), k = document.getElementById('stream-container'), l = document.getElementById('get-still'), m = document.getElementById('toggle-stream'), n = document.getElementById('face_enroll'), o = document.getElementById('close-stream'), p = () => { window.stop(), m.innerHTML = 'Start Screen' }, q = () => { j.src = `${c + ':81'}/stream`, f(k), m.innerHTML = 'Stop Stream' }; l.onclick = () => { p(), j.src = `${c}/capture?_cb=${Date.now()}`, f(k) }, o.onclick = () => { p(), e(k) }, m.onclick = () => { const B = 'Stop Stream' === m.innerHTML; B ? p() : q() }, n.onclick = () => { b(n) }, document.querySelectorAll('.default-action').forEach(B => { B.onchange = () => b(B) }); const r = document.getElementById('agc'), s = document.getElementById('agc_gain-group'), t = document.getElementById('gainceiling-group'); r.onchange = () => { b(r), r.checked ? (f(t), e(s)) : (e(t), f(s)) }; const u = document.getElementById('aec'), v = document.getElementById('aec_value-group'); u.onchange = () => { b(u), u.checked ? e(v) : f(v) }; const w = document.getElementById('awb_gain'), x = document.getElementById('wb_mode-group'); w.onchange = () => { b(w), w.checked ? f(x) : e(x) }; const y = document.getElementById('face_detect'), z = document.getElementById('face_recognize'), A = document.getElementById('framesize'); A.onchange = () => { b(A), 5 < A.value && (i(y, !1), i(z, !1)) }, y.onchange = () => { return 5 < A.value ? (alert('Please select CIF or lower resolution before enabling this feature!'), void i(y, !1)) : void (b(y), !y.checked && (g(n), i(z, !1))) }, z.onchange = () => { return 5 < A.value ? (alert('Please select CIF or lower resolution before enabling this feature!'), void i(z, !1)) : void (b(z), z.checked ? (h(n), i(y, !0)) : g(n)) }
-//             });
-
-//     </script>
-// </body>
-
-// </html>
-// )rawliteral";
-
-// static esp_err_t index_handler(httpd_req_t *req)
-// {
-//   httpd_resp_set_type(req, "text/html");
-//   return httpd_resp_send(req, (const char *)INDEX_HTML, strlen(INDEX_HTML));
-// }
 
 static esp_err_t send_littlefs_file(httpd_req_t *req, const char *path) {
   File file = LittleFS.open(path, "r");

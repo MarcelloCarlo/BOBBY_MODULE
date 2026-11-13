@@ -6,6 +6,7 @@
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>BOBBY'S CONSOLE</title>
     <link rel="stylesheet" href="/assets/css/bootstrap.min.css">
+    <link rel="stylesheet" href="/assets/css/app.css">
     <link rel="stylesheet" href="/assets/css/device-logs.css">
     <!-- Comment this link when deploying -->
     <!-- <link rel="stylesheet" href="css/bootstrap.min.css"> -->
@@ -23,86 +24,130 @@
     <div class="container">
         <form class="row justify-content-center form">
 
-            <div class="col-12 justify-content-center mb-3" id="stream-container">
-                <img id="stream" src="" class="cont_stream img-thumbnail img-fluid mx-auto d-block">
+            <!-- Sticky live feed: stays pinned under the navbar so it remains
+                 visible while scrolling to the controls on a phone. -->
+            <div class="col-12 stream-sticky bg-body pb-2 mb-3 border-bottom" id="stream-container">
+                <img id="stream" src="" class="img-thumbnail rounded-3" alt="Bobby camera feed">
+                <div class="stream-toolbar d-flex gap-2 mt-2">
+                    <button type="button" class="btn btn-outline-success flex-fill" id="toggle-stream">
+                        Open Live Feed
+                    </button>
+                    <button type="button" class="btn btn-outline-success flex-fill" id="get-still">Freeze</button>
+                    <button type="button" class="btn btn-outline-success flex-fill" id="close-stream">Stop</button>
+                </div>
+                <div class="text-center text-secondary small mt-1" id="mic-status" role="status">Mic stopped</div>
             </div>
 
-            <div class="col-lg-6 col-sm-12">
-                <div class="col-12 mb-3">
-                    <div class="btn-group col-12" role="group">
-                        <button type="button" class="btn btn-outline-success col-4" id="toggle-stream">
-                            Open Live Feed
-                        </button>
-                        <button type="button" class="btn btn-outline-success col-4" id="get-still">Freeze
-                            Camera</button>
-                        <button type="button" class="btn btn-outline-success col-4" id="close-stream">
-                            Stop Live Feed
-                        </button>
+            <!-- AI mode -->
+            <div class="col-12 mb-3">
+                <div class="card shadow-sm rounded-3">
+                    <div class="card-body">
+                        <div class="ai-mode-bar d-flex align-items-center gap-2 flex-wrap">
+                            <button type="button" class="btn btn-warning" id="ai-mode-toggle"
+                                aria-pressed="false">Enable AI Mode</button>
+                            <span class="badge text-bg-secondary" id="ai-mode-status" role="status">Manual</span>
+                            <small class="text-secondary flex-grow-1">
+                                AI mode exposes Bobby's full control surface to an external controller. The
+                                robot still enforces its 1.2&nbsp;s motion lease, so it stops if commands stop.
+                            </small>
+                        </div>
+                        <div class="row row-cols-2 row-cols-lg-4 g-2 mt-1">
+                            <div class="col">
+                                <div class="border rounded-3 bg-body-tertiary p-2 h-100">
+                                    <span class="d-block text-uppercase text-secondary fw-semibold"
+                                        style="font-size: .7rem; letter-spacing: .03em;">Distance</span>
+                                    <span class="metric-value font-monospace fw-semibold" id="ai-distance">--</span>
+                                </div>
+                            </div>
+                            <div class="col">
+                                <div class="border rounded-3 bg-body-tertiary p-2 h-100">
+                                    <span class="d-block text-uppercase text-secondary fw-semibold"
+                                        style="font-size: .7rem; letter-spacing: .03em;">Sensor age</span>
+                                    <span class="metric-value font-monospace fw-semibold"
+                                        id="ai-distance-age">--</span>
+                                </div>
+                            </div>
+                            <div class="col">
+                                <div class="border rounded-3 bg-body-tertiary p-2 h-100">
+                                    <span class="d-block text-uppercase text-secondary fw-semibold"
+                                        style="font-size: .7rem; letter-spacing: .03em;">RSSI</span>
+                                    <span class="metric-value font-monospace fw-semibold" id="ai-rssi">--</span>
+                                </div>
+                            </div>
+                            <div class="col">
+                                <div class="border rounded-3 bg-body-tertiary p-2 h-100">
+                                    <span class="d-block text-uppercase text-secondary fw-semibold"
+                                        style="font-size: .7rem; letter-spacing: .03em;">Quality</span>
+                                    <span class="metric-value font-monospace fw-semibold" id="ai-quality">--</span>
+                                </div>
+                            </div>
+                        </div>
                     </div>
-                    <div class="text-center text-muted mt-1" id="mic-status" role="status">Mic stopped</div>
                 </div>
+            </div>
 
-                <div class="border-0 p-0 m-0 w-100">
+            <div class="col-lg-6 col-sm-12" id="manual-controls">
+                <div class="movement-pad">
                     <div class="col-12 mb-3">
-                        <div class="d-flex justify-content-center">
-                            <button type="button" class="btn btn-info col-4" id="Contrarotate">Turn Left
+                        <div class="d-flex justify-content-center gap-2">
+                            <button type="button" class="btn btn-info flex-fill" id="Contrarotate">Turn Left
                                 (Q)</button>
 
-                            <button type="button" class="btn btn-info col-4 offset-4" id="clockwise">Turn Right
+                            <button type="button" class="btn btn-info flex-fill" id="clockwise">Turn Right
                                 (E)</button>
                         </div>
                     </div>
 
                     <div class="col-12 mb-3">
-                        <div class="d-flex justify-content-center">
-                            <button type="button" id="leftup" class="btn btn-success col-4">Left Up
+                        <div class="d-flex justify-content-center gap-2">
+                            <button type="button" id="leftup" class="btn btn-success flex-fill">Left Up
                                 (A+W)</button>
 
-                            <button type="button" id="forward" class="btn btn-success col-4">Forward
+                            <button type="button" id="forward" class="btn btn-success flex-fill">Forward
                                 (W)</button>
 
-                            <button type="button" id="rightup" class="btn btn-success col-4">Right Up
+                            <button type="button" id="rightup" class="btn btn-success flex-fill">Right Up
                                 (D+W)</button>
                         </div>
                     </div>
 
                     <div class="col-12 mb-3">
-                        <div class="d-flex justify-content-center">
-                            <button type="button" id="turnleft" class="btn btn-success col-4">Side Left
+                        <div class="d-flex justify-content-center gap-2">
+                            <button type="button" id="turnleft" class="btn btn-success flex-fill">Side Left
                                 (A)</button>
 
-                            <button type="button" id="turnright" class="btn btn-success col-4 offset-4">Side Right
+                            <button type="button" id="turnright" class="btn btn-success flex-fill">Side Right
                                 (D)</button>
                         </div>
                     </div>
 
                     <div class="col-12 mb-3">
-                        <div class="d-flex justify-content-center">
-                            <button type="button" id="leftdown" class="btn btn-success col-4">Left Down
-                                (A+D)</button>
+                        <div class="d-flex justify-content-center gap-2">
+                            <button type="button" id="leftdown" class="btn btn-success flex-fill">Left Down
+                                (A+S)</button>
 
-                            <button type="button" id="backward" class="btn btn-success col-4">Backward
-                                (D)</button>
+                            <button type="button" id="backward" class="btn btn-success flex-fill">Backward
+                                (S)</button>
 
-                            <button type="button" id="rightdown" class="btn btn-success col-4">Right Down
+                            <button type="button" id="rightdown" class="btn btn-success flex-fill">Right Down
                                 (S+D)</button>
                         </div>
                     </div>
 
                     <div class="col-12 mb-3">
-                        <div class="d-flex justify-content-center">
-                            <button type="button" id="model1" class="btn btn-primary col-4">Free
+                        <div class="d-flex justify-content-center gap-2">
+                            <button type="button" id="model1" class="btn btn-primary flex-fill">Free
                                 Control</button>
-                            <button type="button" id="model2" class="btn btn-primary col-4 offset-4">Obstacle
+                            <button type="button" id="model2" class="btn btn-primary flex-fill">Obstacle
                                 Avoidance</button>
                         </div>
                     </div>
 
                     <div class="col-12">
-                        <div class="d-flex justify-content-center">
-                            <button type="button" id="model3" class="btn btn-primary col-4">Object
+                        <div class="d-flex justify-content-center gap-2">
+                            <button type="button" id="model3" class="btn btn-primary flex-fill">Object
                                 Following</button>
-                            <button type="button" id="model4" class="btn btn-primary col-4 offset-4">Line
+                            <button type="button" id="model4" class="btn btn-primary flex-fill">Line
                                 Tracing</button>
                         </div>
                     </div>
@@ -150,6 +195,15 @@
                     <output for="framesize" id="framesizeValue" aria-hidden="true" class="fw-bold"></output>
                     <input type="range" class="form-range" id="framesize" min="0" max="13" value="8">
                 </div>
+
+                <div class="col-12">
+                    <label for="fps" class="form-label">Stream Frame Rate (FPS):</label>
+                    <output for="fps" id="fpsValue" aria-hidden="true" class="fw-bold"></output>
+                    <input type="range" class="form-range" id="fps" min="1" max="30" value="15">
+                    <small class="form-text text-muted">
+                        Lower values reduce CPU, Wi-Fi airtime, and power draw. 15 FPS is a good balance.
+                    </small>
+                </div>
                 <div class="col-12 mb-3">
                     <label for="lcd-mode" class="form-label">LCD display:</label>
                     <select class="form-select" id="lcd-mode">
@@ -186,32 +240,69 @@
                             <div class="accordion-body">
                                 <div class="mb-3">
                                     <label for="mic-playback-gain" class="form-label">
-                                        Playback gain: <output id="mic-playback-gain-value">0.5×</output>
+                                        Playback gain: <output id="mic-playback-gain-value">3.0×</output>
                                     </label>
                                     <input type="range" class="form-range mic-setting" id="mic-playback-gain" min="0.5"
-                                        max="6" step="0.1" value="0.5">
+                                        max="8" step="0.1" value="3">
                                 </div>
                                 <div class="mb-3">
                                     <label for="mic-compressor-threshold" class="form-label">
-                                        Compressor threshold: <output id="mic-compressor-threshold-value">-10
+                                        Compressor threshold: <output id="mic-compressor-threshold-value">-24
                                             dB</output>
                                     </label>
                                     <input type="range" class="form-range mic-setting" id="mic-compressor-threshold"
-                                        min="-40" max="-10" step="1" value="-10">
+                                        min="-60" max="-6" step="1" value="-24">
                                 </div>
                                 <div class="mb-3">
                                     <label for="mic-compressor-ratio" class="form-label">
-                                        Compressor ratio: <output id="mic-compressor-ratio-value">1:1</output>
+                                        Compressor ratio: <output id="mic-compressor-ratio-value">6:1</output>
                                     </label>
                                     <input type="range" class="form-range mic-setting" id="mic-compressor-ratio" min="1"
-                                        max="12" step="1" value="1">
+                                        max="20" step="1" value="6">
+                                    <small class="d-block text-muted">
+                                        Above 1:1 this evens out loud and quiet speech. 6:1 is a good
+                                        starting point for voice.
+                                    </small>
                                 </div>
                                 <div class="mb-3">
                                     <label for="mic-compressor-release" class="form-label">
-                                        Compressor release: <output id="mic-compressor-release-value">50 ms</output>
+                                        Compressor release: <output id="mic-compressor-release-value">150 ms</output>
                                     </label>
                                     <input type="range" class="form-range mic-setting" id="mic-compressor-release"
-                                        min="0.05" max="0.8" step="0.05" value="0.05">
+                                        min="0.05" max="0.8" step="0.05" value="0.15">
+                                </div>
+                                <div class="mb-3">
+                                    <label for="mic-highpass" class="form-label">
+                                        Low-cut filter: <output id="mic-highpass-value">300 Hz</output>
+                                    </label>
+                                    <input type="range" class="form-range mic-setting" id="mic-highpass" min="20"
+                                        max="600" step="10" value="300">
+                                    <small class="d-block text-muted">
+                                        Measured rumble sits below 250 Hz, so 300 Hz removes it while keeping
+                                        speech. Raise it if rumble persists; lower it if voices sound thin.
+                                    </small>
+                                </div>
+                                <div class="mb-3">
+                                    <label for="mic-presence" class="form-label">
+                                        Speech presence boost: <output id="mic-presence-value">+9 dB</output>
+                                    </label>
+                                    <input type="range" class="form-range mic-setting" id="mic-presence" min="0"
+                                        max="18" step="1" value="9">
+                                    <small class="d-block text-muted">
+                                        Lifts the 1-3 kHz band where consonants live. This is what makes
+                                        speech intelligible on this mic.
+                                    </small>
+                                </div>
+                                <div class="mb-3">
+                                    <label for="mic-noise-gate" class="form-label">
+                                        Noise gate: <output id="mic-noise-gate-value">-38 dB</output>
+                                    </label>
+                                    <input type="range" class="form-range mic-setting" id="mic-noise-gate" min="-70"
+                                        max="-10" step="1" value="-38">
+                                    <small class="d-block text-muted">
+                                        Mutes the stream below this level. Raise it toward -30 dB if hiss
+                                        remains; lower it toward -50 dB if quiet speech is cut off.
+                                    </small>
                                 </div>
                                 <button type="button" class="btn btn-outline-secondary btn-sm"
                                     id="mic-settings-reset">Reset defaults</button>

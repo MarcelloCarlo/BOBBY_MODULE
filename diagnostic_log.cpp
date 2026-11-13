@@ -9,8 +9,8 @@
 
 namespace
 {
-constexpr uint32_t kLogCapacity = 48;
-constexpr size_t kFormattedLogSize = 512;
+constexpr uint32_t kLogCapacity = 24;
+constexpr size_t kFormattedLogSize = 192;
 
 BobbyLogEntry logEntries[kLogCapacity] = {};
 uint32_t latestSequence = 0;

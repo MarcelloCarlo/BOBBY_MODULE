@@ -14,7 +14,7 @@ export function initCamera(onStreamingChange) {
 
     function startStream() {
         stream.src = `${document.location.origin}:81/stream?_cb=${Date.now()}`;
-        streamContainer.classList.remove('hidden');
+        streamContainer.classList.remove('d-none');
         toggleStream.dataset.streaming = 'true';
         toggleStream.textContent = 'Stop Live Feed';
         onStreamingChange(true);
@@ -27,12 +27,12 @@ export function initCamera(onStreamingChange) {
     getStill.addEventListener('click', function () {
         stopStream();
         stream.src = `${document.location.origin}/capture?_cb=${Date.now()}`;
-        streamContainer.classList.remove('hidden');
+        streamContainer.classList.remove('d-none');
     });
 
     closeStream.addEventListener('click', function () {
         stopStream();
-        streamContainer.classList.add('hidden');
+        streamContainer.classList.add('d-none');
     });
 
     toggleStream.addEventListener('click', function () {
