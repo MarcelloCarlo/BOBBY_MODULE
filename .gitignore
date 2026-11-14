@@ -1,2 +1,7 @@
 build/
 .vscode/
+
+# Robot run artifacts: logs, learned model, captured frames, map analysis.
+# These are per-run data, not source. They live in the repo so they survive
+# %TEMP% cleanup, but they must never be committed.
+runs/

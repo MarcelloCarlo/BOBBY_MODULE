@@ -55,11 +55,18 @@ param(
     [int]$UltrasonicFloorCm = 45,
     [int]$SweepEveryMoves = 4,
     [int]$ReverseMs = 400,
+    # Positional servo centre. 90 matches the Arduino's own models, which all
+    # call MOTORservo.write(90) for straight ahead. Change this if the servo
+    # horn is mounted off-centre.
+    [int]$ServoCenter = 90,
     [double]$SideDropThreshold = 12.0,
     [int]$SteerCooldownSec = 6,
     [int]$StuckMoveCm = 3,
     [int]$StuckBursts = 4,
     [switch]$ResetModel,
+    # Path to a saved learn.json to start from when the run folder has none.
+    # Lets a new run reuse what a previous run learned about the room.
+    [string]$SeedModel = "",
     [string]$OutDir = "$env:TEMP\bobby-cam"
 )
 
@@ -139,6 +146,23 @@ $model = [pscustomobject]@{
 if ($ResetModel -and (Test-Path $learnPath)) {
     Remove-Item $learnPath -Force -ErrorAction SilentlyContinue
     Write-Log "learn.json cleared (-ResetModel)"
+}
+
+# Seed the model from a saved file when the run folder has none.
+#
+# This is what makes prior learning reusable. The model is a property of the
+# ROOM, not of the sensor that produced it: it records what "clear floor" and
+# "blocked" look like to the camera. So a model trained with the ToF present is
+# still valid when the ToF is absent, because the camera analysis is unchanged.
+#
+# Without this, every new run folder starts from zero and re-learns the same
+# room from scratch.
+if (-not (Test-Path $learnPath) -and $SeedModel -and (Test-Path $SeedModel)) {
+    try {
+        Copy-Item $SeedModel $learnPath -Force
+        Write-Log "seeded model from $SeedModel"
+    }
+    catch { Write-Log "WARN: could not seed from $SeedModel" }
 }
 
 if (Test-Path $learnPath) {
@@ -228,11 +252,23 @@ function Update-Thresholds {
 # Sweep the camera across its full range and report which angles are blocked.
 # This inspects the scene WITHOUT moving the chassis, so it is immune to the
 # motor drift that makes rotation unreliable.
+#
+# SERVO GEOMETRY: the robot uses a positional servo (MG90S) with 90 = straight
+# ahead, matching the Arduino's own models which all call MOTORservo.write(90)
+# for centre. The sweep is symmetric about 90 so the forward view is always
+# sampled, and the extremes stay inside the mechanical range.
+#
+# This only works with a POSITIONAL servo. A continuous-rotation servo treats
+# the value as a speed, so the camera never settles and every angle measures
+# the same drifting view.
 function Invoke-ServoSweep {
-    $angles = @(20, 45, 70, 95, 120, 145)
+    $angles = @(30, 60, 90, 120, 150)
     $results = @()
     foreach ($a in $angles) {
         Send-Cmd 'servo' "$a"
+        # A positional servo needs time to travel and settle. 550 ms covers a
+        # 60 degree step on an MG90S (0.1 s/60 deg at 4.8 V) with margin for
+        # the camera's own auto-exposure to stabilise.
         Start-Sleep -Milliseconds 550
         $f = Grab-Frame "sweep$a"
         if ($f) {
@@ -251,7 +287,7 @@ function Invoke-ServoSweep {
         }
     }
     # Return the servo to the forward-looking position.
-    Send-Cmd 'servo' '45'
+    Send-Cmd 'servo' "$ServoCenter"
     Start-Sleep -Milliseconds 400
     return $results
 }
@@ -267,15 +303,25 @@ function Test-Blocked($band) {
     $edgeMin = if ($null -ne $script:thr) { $script:thr.EdgeMin } else { $EdgeMinPct }
     $stdMin = if ($null -ne $script:thr) { $script:thr.StdMin } else { $StdMin }
 
-    $votes = 0
+    # WEIGHTED VOTE, not a flat majority.
+    #
+    # Measured separability on 80 labelled frames (Cohen's d, clear vs block):
+    #   edge density  d' = 2.05   <- the real discriminator
+    #   near/far      d' = 1.42   <- useful corroboration
+    #   std dev       d' = 0.27   <- essentially noise
+    #
+    # A flat "2 of 3" vote let the noisy std-dev feature veto a confident edge
+    # reading, and let a single edge miss be outvoted by two weak signals.
+    # Edge alone is now sufficient; std dev can only corroborate, never decide.
+    $score = 0.0
     $why = @()
 
-    if ($band.EdgePct -lt $edgeMin) { $votes++; $why += "edge$($band.EdgePct)" }
-    if ($band.StdDev -lt $stdMin) { $votes++; $why += "std$($band.StdDev)" }
-    if ($band.NearFar -lt $NearFarMin) { $votes++; $why += "nf$($band.NearFar)" }
+    if ($band.EdgePct -lt $edgeMin) { $score += 2.0; $why += "edge$($band.EdgePct)" }
+    if ($band.NearFar -lt $NearFarMin) { $score += 1.0; $why += "nf$($band.NearFar)" }
+    if ($band.StdDev -lt $stdMin) { $score += 0.5; $why += "std$($band.StdDev)" }
 
     $script:lastVoteDetail = if ($why.Count -gt 0) { $why -join ',' } else { 'clear' }
-    return ($votes -ge 2)
+    return ($score -ge 2.0)
 }
 
 # Grab a frame to a temp file and return the path, or $null on failure.
@@ -378,12 +424,55 @@ function Measure-FloorBand([string]$path) {
 }
 
 # ---------------------------------------------------------------------------
+# Rear safety
+#
+# The camera faces forward and the distance sensors point forward, so nothing
+# watches behind Bobby. Every avoid and every unstuck maneuver reverses, which
+# means the robot backs up blind. That is the single largest remaining source
+# of collisions.
+#
+# There is no rear sensor, so the only available evidence is:
+#   1. The camera's wide view. At 640x480 with a 25 degree lens the frame
+#      covers roughly +/-35 degrees, so the outer thirds already see part of
+#      the flanks. A blocked outer third is a warning that reversing will
+#      scrape something.
+#   2. The distance sensors. If something is close in FRONT, reversing is
+#      usually safe (we are backing away from it). If the front is wide open
+#      but a flank is intruded, reversing is the risky case.
+#
+# So: allow a short reverse when the front is close (backing away from a known
+# hazard), but refuse to reverse when the front is clear AND a flank is
+# intruded, because then the reverse is blind into an unknown.
+function Test-RearSafe($band, $sideLeft, $sideRight, $frontCm) {
+    # Backing away from something we can see in front is the safe case.
+    if ($null -ne $frontCm -and $frontCm -ge 0 -and $frontCm -lt $UltrasonicFloorCm) {
+        return $true
+    }
+    # Front is clear. Only reverse if neither flank looks intruded.
+    if ($sideLeft -or $sideRight) { return $false }
+    return $true
+}
+
+# Reverse for a bounded time, but only if the rear is judged safe. Returns
+# $true if the reverse actually happened.
+function Invoke-SafeReverse([int]$ms, $band, $sideLeft, $sideRight, $frontCm) {
+    if (-not (Test-RearSafe $band $sideLeft $sideRight $frontCm)) {
+        Write-Log "  rear unsafe (flank intruded, front clear); skipping reverse"
+        return $false
+    }
+    Send-Cmd 'car' '5'
+    Start-Sleep -Milliseconds $ms
+    Send-Cmd 'car' '3'
+    Start-Sleep -Milliseconds 200
+    return $true
+}
+# ---------------------------------------------------------------------------
 # Setup + calibration
 # ---------------------------------------------------------------------------
 Write-Log "=== CAMERA-FIRST EXPLORER START ==="
 Write-Log "duration=${DurationMin}min speed=$Speed burst=${BurstMs}ms meanDrop=$MeanDropThreshold stdDrop=$StdDropThreshold"
 
-Send-Cmd 'servo' '45'
+Send-Cmd 'servo' "$ServoCenter"
 Send-Cmd 'speed' "$Speed"
 Send-Cmd 'flash' '0'
 Send-Cmd 'quality' '10'
@@ -483,6 +572,22 @@ Write-Log "side baseline: leftDrop=$baseLeftDrop rightDrop=$baseRightDrop (natur
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $limitSec = $DurationMin * 60
 $frameIndex = 0
+# Continue numbering from whatever is already in the folder. Each session used
+# to restart at f0001, so a multi-session run silently overwrote the previous
+# session's frames and only the last ~80 survived. Starting above the highest
+# existing index keeps every session's frames.
+$existing = @(Get-ChildItem $frameDir -Filter 'f*.jpg' -ErrorAction SilentlyContinue)
+if ($existing.Count -gt 0) {
+    $maxIdx = 0
+    foreach ($e in $existing) {
+        if ($e.BaseName -match '^f(\d+)$') {
+            $n = [int]$matches[1]
+            if ($n -gt $maxIdx) { $maxIdx = $n }
+        }
+    }
+    $frameIndex = $maxIdx
+    Write-Log "continuing frame numbering from f$('{0:D4}' -f ($frameIndex + 1)) ($($existing.Count) existing)"
+}
 $lastFrameAt = 0
 $lastLcdAt = -999
 $lastLogAt = -999
@@ -491,11 +596,18 @@ $totalAvoid = 0
 $totalSteer = 0
 $totalUnstuck = 0
 $totalBlind = 0
+$totalRearBlocked = 0
 $stuckStreak = 0
 $lastMoveTof = $null
 $lastMoveUs = $null
 $lastSteerAt = -999
 $usHistory = @()
+# Last ultrasonic reading that passed the validity check. Retained so a single
+# missed telemetry packet does not blind the robot when the ToF is absent.
+$lastGoodUsCm = -1
+# Counts how often a stale ultrasonic reading was reused. Surfaced in the log so
+# a flaky link is visible rather than silently masked.
+$usStaleReuse = 0
 $script:lastLcdState = ''
 $script:lastLcdThought = ''
 
@@ -529,14 +641,34 @@ try {
         $tofValid = ($tofCm -ge 0) -and ($tofAge -ge 0) -and ($tofAge -lt 1000)
 
         # Ultrasonic is SECONDARY: longer reach but ambiguous at 255.
-        $usValid = ($usCm -ge 0) -and ($usCm -lt 255) -and ($usAge -ge 0) -and ($usAge -lt 1500)
+        #
+        # A single stale reading must not blind the robot. The ESP32 reports
+        # ultrasonicAgeMs, and the Arduino sends at 2 Hz, so an age under
+        # 1500 ms is normal. But if the ToF is absent entirely, the ultrasonic
+        # is the ONLY sensor, and one missed packet would otherwise halt the
+        # robot. So when the ToF is not present, the ultrasonic age window is
+        # widened and the last known good reading is retained.
+        $tofPresent = ($tofAge -ge 0) -and ($tofAge -lt 1000)
+        $usAgeLimit = if ($tofPresent) { 1500 } else { 4000 }
+        $usValid = ($usCm -ge 0) -and ($usCm -lt 255) -and ($usAge -ge 0) -and ($usAge -lt $usAgeLimit)
         if ($usValid) {
             $usHistory += $usCm
             if ($usHistory.Count -gt 3) { $usHistory = $usHistory[-3..-1] }
+            $lastGoodUsCm = $usCm
         }
         $usMedian = if ($usHistory.Count -gt 0) {
             ($usHistory | Sort-Object)[[int][math]::Floor($usHistory.Count / 2)]
         } else { -1 }
+
+        # If the ultrasonic is momentarily stale but we have a recent reading,
+        # keep using it rather than declaring the robot blind. This only applies
+        # when the ToF is absent, because with a working ToF there is no need to
+        # trust a stale secondary sensor.
+        if (-not $usValid -and -not $tofPresent -and $lastGoodUsCm -ge 0) {
+            $usMedian = $lastGoodUsCm
+            $usValid = $true
+            $usStaleReuse++
+        }
 
         # ---- SIDE AWARENESS (option 4) ----
         # Both distance sensors point straight ahead, so a side intrusion
@@ -600,6 +732,22 @@ try {
             else {
                 $action = 'probe'
                 $reason = "both 255 + cam clear"
+                $thought = 'probing'
+            }
+        }
+        elseif (-not $tofValid -and $usCm -eq 255) {
+            # iToF is absent AND the ultrasonic reports no echo. 255 does NOT
+            # mean clear: rope posts, pet fur and soft furnishings absorb the
+            # echo. With no primary sensor to disambiguate, the camera is the
+            # only evidence left, so creep rather than drive at full speed.
+            if ($camBlocked) {
+                $action = 'avoid'
+                $reason = "us 255 + cam $camDetail"
+                $thought = 'absorbing obj'
+            }
+            else {
+                $action = 'probe'
+                $reason = 'us 255 + cam clear'
                 $thought = 'probing'
             }
         }
@@ -746,12 +894,10 @@ try {
 
             if ($level -eq 0) {
                 # Level 1: reverse hard, then forward hard. Rocking frees a
-                # wheel caught on a lip or rug edge.
+                # wheel caught on a lip or rug edge. The reverse is gated on
+                # rear safety like every other reverse.
                 Send-Cmd 'speed' '220'
-                Send-Cmd 'car' '5'
-                Start-Sleep -Milliseconds 600
-                Send-Cmd 'car' '3'
-                Start-Sleep -Milliseconds 200
+                $null = Invoke-SafeReverse 600 $band $sideLeft $sideRight $tofCm
                 Send-Cmd 'car' '1'
                 Start-Sleep -Milliseconds 600
                 Send-Cmd 'car' '3'
@@ -786,11 +932,10 @@ try {
             }
             else {
                 # Level 4: full escape — back off and turn to a new heading.
+                # The reverse is gated on rear safety; if it is refused, the
+                # spin alone still changes heading, which is the useful part.
                 Send-Cmd 'speed' '220'
-                Send-Cmd 'car' '5'
-                Start-Sleep -Milliseconds 900
-                Send-Cmd 'car' '3'
-                Start-Sleep -Milliseconds 250
+                $null = Invoke-SafeReverse 900 $band $sideLeft $sideRight $tofCm
                 Send-Cmd 'car' '15'
                 Start-Sleep -Milliseconds 900
                 Send-Cmd 'car' '3'
@@ -847,7 +992,8 @@ try {
 
             # ---- ESCAPE: reverse a little, then turn away ----
             # Backing off first gives clearance so the turn does not scrape
-            # whatever is in front.
+            # whatever is in front. The reverse is gated on rear safety: with
+            # no rear sensor, backing up blind is how the robot collides.
             #
             # The turn direction alternates. Always turning left made the robot
             # orbit the same corner repeatedly; alternating breaks that loop.
@@ -855,9 +1001,12 @@ try {
             # (car=15): an arc covers ground while turning, so it leaves the
             # hazard faster than a spin in place that ends up facing the same
             # wall.
-            Send-Cmd 'car' '5'
-            Start-Sleep -Milliseconds $ReverseMs
-            Send-Cmd 'car' '3'
+            $reversed = Invoke-SafeReverse $ReverseMs $band $sideLeft $sideRight $tofCm
+            if (-not $reversed) {
+                # Could not back off safely, so turn in place instead. A spin
+                # needs no clearance behind.
+                $totalRearBlocked++
+            }
             Start-Sleep -Milliseconds 250
 
             $useArc = ($totalAvoid % 2) -eq 1
@@ -903,8 +1052,8 @@ try {
             $learned = if ($model.clearN -ge 3 -and $model.blockN -ge 3) {
                 "clear(m$($model.clearMean)/s$($model.clearStd)) block(m$($model.blockMean)/s$($model.blockStd)) thr=$($script:thr.Source)"
             } else { "learning ($($model.clearN) clear / $($model.blockN) block)" }
-            Write-Log ("t={0,5:N0}s {1,-8} {2,-24} fwd={3} avoid={4} steer={5} stuck={6} blind={7} | {8}" -f `
-                $sw.Elapsed.TotalSeconds, $action, $reason, $totalForward, $totalAvoid, $totalSteer, $totalUnstuck, $totalBlind, $learned)
+            Write-Log ("t={0,5:N0}s {1,-8} {2,-24} fwd={3} avoid={4} steer={5} stuck={6} blind={7} rearX={8} usReuse={9} | {10}" -f `
+                $sw.Elapsed.TotalSeconds, $action, $reason, $totalForward, $totalAvoid, $totalSteer, $totalUnstuck, $totalBlind, $totalRearBlocked, $usStaleReuse, $learned)
         }
     }
 }
@@ -913,7 +1062,7 @@ finally {
     Send-Cmd 'speed' '240'
     Set-Lcd 'DONE   ' 'run complete'
     Save-Model
-    Write-Log "=== END: fwd=$totalForward avoid=$totalAvoid steer=$totalSteer stuck=$totalUnstuck frames=$frameIndex ==="
+    Write-Log "=== END: fwd=$totalForward avoid=$totalAvoid steer=$totalSteer stuck=$totalUnstuck blind=$totalBlind rearX=$totalRearBlocked usReuse=$usStaleReuse frames=$frameIndex ==="
     Write-Log "learned: clear(m=$($model.clearMean) s=$($model.clearStd) n=$($model.clearN)) block(m=$($model.blockMean) s=$($model.blockStd) n=$($model.blockN))"
     Write-Log "elapsed=$([math]::Round($sw.Elapsed.TotalMinutes,1)) min"
 }

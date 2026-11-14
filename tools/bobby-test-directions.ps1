@@ -84,7 +84,7 @@ Write-Output "=== DIRECTION TEST  speed=$Speed drive=${DriveMs}ms ==="
 Write-Output "boot=$($status.bootCount) rssi=$($status.rssi)"
 Write-Output ""
 
-Send-Cmd 'servo' '45'
+Send-Cmd 'servo' '90'
 Send-Cmd 'speed' "$Speed"
 Send-Cmd 'flash' '0'
 Send-Cmd 'quality' '10'

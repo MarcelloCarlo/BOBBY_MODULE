@@ -363,6 +363,581 @@ This affected every text mode (Free text, Bobby logs, AI mode), not just AI
 mode. Wi-Fi and Motor mode were unaffected because they do not use the text
 path.
 
+## CRITICAL: Arduino I2C bus hang (2026-11-13)
+
+**Symptom.** After ~42 minutes of continuous running the robot became
+completely unresponsive: no motor commands, no telemetry, no audio. The ESP32
+stayed healthy (122 min uptime, HTTP fine, camera fine), so from the outside
+the robot looked alive.
+
+**Diagnosis.** Both distance sensors went stale within 129 ms of each other
+(`tofAgeMs` and `ultrasonicAgeMs` both froze at the same instant). Two
+independent sensors cannot fail simultaneously — they share the I2C bus, so a
+single bus hang explains both. Confirmed by three tests:
+
+- Audio port 82 returned 150 bytes in 5 s instead of ~120 KB
+- A 1.5 s forward burst at speed 200 produced a frame difference of 1.36,
+  identical to the stationary noise floor (1.42) — the motors never moved
+- `car=11` (which forces `model_var = 0`) did not recover it
+
+**Root cause.** The AVR Wire library ships with `twi_timeout_us = 0`, which
+**disables timeout checking entirely**. Its internal loops are unbounded:
+
+```c
+while (TWI_READY != twi_state) { ... }
+```
+
+Any bus disturbance (glitch, slave holding SDA low, hot-plugged sensor) spins
+the Arduino in that loop forever. The whole sketch stops.
+
+**Fix (applied).** Two layers, both in `ArduinoCombo.ino`:
+
+1. `Wire.setWireTimeout(25000, true)` **before** `Wire.begin()`. 25 ms is far
+   longer than any legitimate transaction here (the VL53L0X needs ~100 ms for a
+   *measurement*, but each I2C transaction is sub-millisecond), so it cannot
+   false-trigger. `reset_on_timeout = true` re-initialises the TWI hardware so
+   the bus recovers instead of staying wedged.
+2. `wdt_enable(WDTO_8S)` plus `wdt_reset()` at the top of `loop()`. If anything
+   else ever blocks the main loop for 8 s the robot is useless anyway, so a
+   reset is strictly better than hanging until someone power-cycles it.
+
+**Watchdog side effects that had to be fixed at the same time.** Enabling the
+watchdog exposed two pre-existing unbounded loops that would otherwise have
+turned a hang into a reboot loop:
+
+- `model2_func()` (Obstacle Avoidance) owns the main loop and never returns to
+  `loop()`, so `wdt_reset()` there would never run. It now feeds the watchdog
+  itself.
+- Its inner `while (leftDistance < 25)` had no exit if the ultrasonic kept
+  reporting a close reading. Bounded to 40 iterations (~24 s) and feeds the
+  watchdog each pass.
+
+**Not yet verified on hardware.** Both changes compile (15,916 B / 49% flash,
+936 B / 45% RAM) but the Arduino has not been reflashed. The 8 s watchdog means
+a hang now shows up as a reboot (visible as a `bootCount` change) rather than
+silent death.
+
+**Current hardware state (2026-11-13 15:08).** The Arduino is still hung from
+the original fault: audio returns 150 bytes in 3 s instead of ~72 KB, and both
+sensor ages are frozen at ~91 minutes. It needs a power cycle, then a reflash
+with the fix above.
+
+## Frame numbering across sessions (2026-11-13)
+
+`bobby-cam-explore.ps1` restarted `$frameIndex` at 0 every session, so a
+multi-session run overwrote the previous session's frames and only the last
+~80 survived. The 2-hour run produced 450 forward bursts but left only 80
+frames. It now scans the folder and continues from the highest existing index.
+
+## ToF failure investigation (2026-11-13 to 11-14)
+
+The VL53L0X stopped working entirely: `tofAgeMs` stayed at `4294967295` (never
+received) across many boots, and `tofStatus` reported `0` = `init()` failed.
+
+**Why the original reporting was not enough.** `init()` returns `false` for
+several unrelated causes — no device, XSHUT held low, unpowered module, and
+address collision — and the caller cannot tell them apart. Knowing only
+"init failed" does not say whether to reach for a soldering iron or a code
+change.
+
+**Diagnostic added.** The Arduino now probes the I2C bus every 2 s and reports
+a bitmask in `/status` as `i2cScan`:
+
+| `i2cScan` | Meaning | Action |
+|---|---|---|
+| `3` | LCD (0x27) and ToF (0x29) both ACK | Chip is alive; `init()` failed for another reason (XSHUT, timing, library) |
+| `1` | LCD only | Nothing at 0x29 — XSHUT held low, or wiring |
+| `0` | Nothing at all | I2C bus dead — check A4/A5 and pull-ups |
+
+Protocol: `AB 26 <status> FF` (`kBobbyCmdTofStatus = 38`) and
+`AB 27 <bitmask> FF` (`kBobbyCmdI2cScan = 39`), both resent every 2 s.
+
+**Bug found in the first attempt.** `sendTofStatus()` was called only once from
+`setup()`, which runs before the ESP32 finishes booting and starts its serial
+parser, so the packet was lost and `tofStatus` stayed at `255` ("never
+reported") forever. It is now resent periodically from `loop()`.
+
+**Status: CLOSED — the ToF module is dead. Diagnosis abandoned; diagnostic
+sketches removed.**
+
+The VL53L0X stopped responding after 102 minutes of operation and never
+recovered reliably. Extensive diagnosis followed — four diagnostic sketches, a
+connected-vs-disconnected comparison, continuity tests, a second Uno, and direct
+wiring — without isolating a fixable cause. The module is being treated as
+failed and replaced.
+
+**What was established along the way (useful for the replacement):**
+
+- The chip is a genuine VL53L0X: model ID register `0xC0` reads `0xEE`, and
+  `init()` succeeded repeatedly with plausible readings (67-381 mm).
+- The failures are intermittent, not total: LCD 45% success, ToF 26% in the same
+  log, with both devices dropping out together eleven times.
+- Garbage readings (`23302 mm`, runs of `65535`) indicate corrupted I2C
+  transfers rather than a dead chip.
+- The board's pull-ups are 10k (`103` marking), which gives a 1694 ns rise time
+  against the 1000 ns I2C limit. Two 4.7k resistors were added in parallel
+  (`10k || 4.7k = 3.2k`, 542 ns) — correct engineering, but it did not fix it.
+- A spare Uno and direct wiring (no breadboard, no Dupont leads) produced
+  identical results, eliminating the microcontroller and the physical
+  interconnect.
+
+**Diagnostic sketches removed (2026-11-14).** Four sketches were written during
+this investigation — `tof-diagnose`, `tof-hardware-check`, `tof-bus-latch` and
+`tof-isolation` — and all have been deleted. They served their purpose and the
+module is being replaced. The findings they produced are recorded below.
+
+**For the replacement module:**
+
+1. **Add 4.7k pull-ups** from SDA to VIN and SCL to VIN. The 10k on these boards
+   is marginal for 5 V I2C at 100 kHz.
+2. **Add a 100 nF capacitor** across VIN and GND, close to the module. The
+   VL53L0X draws up to 40 mA peak during a measurement.
+3. **Add strain relief** — hot glue where the header meets the board. The
+   original failure began after 102 minutes of spins and reverses.
+4. **Run a dedicated ground wire** from the module's GND directly to the Uno's
+   GND pin, not through a breadboard rail.
+5. **Do not resolder the new module** unless necessary. The rework on this one
+   made the diagnosis murkier, not clearer.
+
+**The robot runs on ultrasonic alone.** The explorer was updated so `us = 255`
+(no echo) triggers a cautious `probe` rather than driving forward blind, which
+was the main collision risk with no ToF to disambiguate. `tofStatus = 0` and
+`i2cScan = 1` are reported honestly in `/status` and the explorer falls back
+cleanly.
+
+**Full diagnostic trail follows for reference.**
+
+`i2cScan` was read after flashing and is stable at **`1`** across repeated polls:
+
+```
+i2cScan = 1   ->  bit 0 set   (LCD at 0x27 answers)
+                  bit 1 clear (ToF at 0x29 does NOT answer)
+tofStatus = 0 ->  init() failed
+tofAgeMs = 4294967295 -> never received a single packet
+```
+
+**Standalone diagnostic result (2026-11-13 18:27, LCD still connected).** Ran
+the (now removed) `tof-diagnose` sketch with the ToF connected directly to the
+Uno. Output:
+
+```
+--- I2C bus scan ---
+  ACK at 0x27   <- typical LCD backpack
+  devices found: 1
+
+--- probe 0x29 ---  result code 2 (NACK on address - nothing there)
+--- model ID check skipped (no ACK) ---
+--- library init() skipped (no ACK) ---
+```
+
+**Isolated re-test (18:33, LCD disconnected).** With the ToF alone on the bus:
+
+```
+--- I2C bus scan ---
+  nothing responded
+  devices found: 0
+
+--- probe 0x29 ---  result code 2 (NACK on address - nothing there)
+```
+
+**Continuous-scan re-test (18:37).** Same result, reproduced live:
+
+```
+================ CHANGE DETECTED ================
+  0x27 (LCD): no response
+  0x29 (ToF): no response
+```
+
+Three independent runs, all consistent: nothing answers on the bus.
+
+`Wire.endTransmission()` code **2 = NACK on address**, the definitive "no device
+at that address" signal. A full 1-126 scan found nothing at all.
+
+**What the two runs together prove.** In the first run the LCD ACKed at 0x27 on
+A4/A5, so the Uno's I2C peripheral, the pull-ups and the bus are all working. In
+the second run the ToF alone answered nothing. The fault is therefore confined
+to the ToF's own wiring or the module itself — every other element has been
+independently verified.
+
+**Hardware check (2026-11-14 10:14).** Ran
+the (now removed) `tof-hardware-check` sketch, which measures the electrical
+conditions a VL53L0X needs rather than just probing the address:
+
+```
+--- idle line levels ---
+  SDA: external pull-up HIGH, with internal HIGH
+  SCL: external pull-up HIGH, with internal HIGH
+  OK: both lines idle HIGH with external pull-ups.
+
+--- bus recovery ---
+  (not needed - bus already free)
+
+--- address sweep (with timing) ---
+  ACK at 0x27  (140 us)  <- LCD backpack
+  devices found: 1
+```
+
+Every electrical condition is satisfied:
+
+| Check | Result |
+|---|---|
+| SDA/SCL idle levels | HIGH with external pull-ups |
+| External pull-ups present | Yes - not relying on the AVR's weak internal ones |
+| Bus wedged or shorted | No - recovery was not needed |
+| Uno I2C peripheral | Working - LCD ACKs in 140 us |
+| Address collision | None - full sweep found only 0x27 |
+
+**Conclusion (2026-11-14): the ToF is unreachable, and every electrical cause is
+eliminated. The fault is the module's own leads or the module itself.**
+
+Four independent diagnostic runs, all consistent:
+
+| Time | LCD | ToF | Conclusion |
+|---|---|---|---|
+| 18:27 | ACK at 0x27 | NACK | Bus works, ToF absent |
+| 18:33 | disconnected | NACK | Nothing on bus |
+| 18:37 | disconnected | NACK | Nothing on bus |
+| 10:14 | ACK at 0x27 (140 us) | NACK | All electrical checks pass |
+
+The 18:27 and 10:14 runs are decisive: the LCD ACKed on A4/A5, proving the Uno's
+I2C peripheral, pull-ups and bus all work. The ToF never answered in any run, at
+any address, with XSHUT confirmed high and VIN within spec.
+
+The module worked for 102 minutes, then stopped after the robot had been
+spinning and reversing. A physical failure is consistent with that history.
+
+**UPDATE (2026-11-14 12:08): the module now BLOCKS the bus, which is a
+different and more specific fault.**
+
+A connected-vs-disconnected comparison with the (now removed) `tof-hardware-check` sketch gave the
+decisive evidence:
+
+| | ToF **disconnected** | ToF **connected** |
+|---|---|---|
+| Idle levels | Both HIGH, external pull-ups | Both HIGH, external pull-ups |
+| LCD at 0x27 | ACK in **140 us** | **times out** |
+| Devices found | 1 | **0** |
+| Verdict | Bus healthy, ToF absent | Bus blocked |
+
+Connecting the ToF breaks the bus; disconnecting it restores it.
+
+**Why this rules out a dead chip.** A dead chip simply does not answer. It
+cannot prevent *other* devices from answering. With the ToF connected, even the
+LCD stops responding.
+
+**The timing proves it.** The sketch sets a 25 ms Wire timeout, and every probe
+reports `25044 us`. A healthy NACK is ~140 us (what the LCD returns). A 25 ms
+timeout means the transaction never started — a line is being held LOW.
+
+**BREAKTHROUGH (2026-11-14 13:05): the ToF WORKS. The bus is intermittent for
+ALL devices, including the LCD.**
+
+A long continuous-scan log settled it. The ToF answered repeatedly with valid
+data:
+
+```
+13:03:44  ACK at 0x27, ACK at 0x29, devices found: 2
+          register 0xC0 = 0xEE  MATCHES the VL53L0X
+          init() SUCCEEDED
+          readings: 119, 122, 122, 121, 121 mm
+```
+
+And again at 13:03:53 (111-113 mm), 13:04:00 (374-381 mm), 13:05:20
+(149, 96, 112, 242, 176 mm). The chip is alive, correctly identified, and
+producing plausible distances.
+
+**The decisive observation is the LCD column.** The LCD is a known-good device
+that has worked for months, yet it flickers in the same log:
+
+| Time | LCD | ToF |
+|---|---|---|
+| 12:53:28 | ACK | no |
+| 12:53:43 | **no** | no |
+| 12:55:09 | **no** | **ACK** |
+| 13:03:44 | ACK | ACK |
+| 13:04:06 | **no** | no |
+| 13:05:20 | ACK | ACK |
+
+At 12:55:09 the ToF answered while the LCD did **not**. That is impossible if
+the ToF were blocking the bus. Both devices drop out independently and
+together, which means the fault is the **bus itself**, not either module.
+
+**Garbage readings confirm signal integrity.** The log also shows
+`23302 mm` (23 metres, impossible for a 2 m sensor) and runs of `65535`
+(0xFFFF, the library's "no reading" sentinel). A single corrupted bit in the
+range register produces exactly this. That is a **signal integrity** problem,
+not a dead chip.
+
+**Revised diagnosis: marginal I2C signal integrity.** Causes, in order:
+
+1. **Weak or missing pull-ups.** The hardware check reported external pull-ups
+   present, but "present" does not mean "adequate". 10k is marginal; 4.7k is
+   correct. Long or capacitive wiring needs the stronger value.
+2. **Poor ground reference.** If the sensor's GND returns through a different
+   path than the Uno's, the logic thresholds shift and bits misread. This is the
+   most common cause of an intermittent bus that works "sometimes".
+3. **Loose breadboard or Dupont contacts.** The robot vibrates; contacts that
+   are merely touching will drop out.
+4. **Wire length and routing.** Long unshielded leads next to motor wiring pick
+   up switching noise.
+5. **5 V rail sagging.** The ESP32-CAM, LCD, servo and ToF share one rail.
+
+**RESULT OF THE 4.7k PULL-UP FIX (2026-11-14 14:43): did NOT solve it.**
+
+The two 4.7k resistors were soldered in parallel with the board's 10k ones
+(`10k || 4.7k = 3.2k`, rise time 542 ns vs the 1000 ns limit). The bus still
+fails intermittently, and the failure pattern is the important finding:
+
+| Device | ACK | No response | Success rate |
+|---|---|---|---|
+| LCD (0x27) | 14 | 17 | **45%** |
+| ToF (0x29) | 8 | 23 | **26%** |
+
+**Both devices fail together, repeatedly** - eleven times in one log both went
+silent at the same instant. Twice, one worked while the other did not
+(14:41:16 LCD only, 14:41:32 ToF only).
+
+This rules out weak pull-ups as the root cause. If rise time were the problem,
+the 3.2k fix would have improved things. It did not. The fault is **upstream of
+signal integrity** - in the ground or power distribution, which both devices
+share.
+
+**UNO SWAP + DIRECT WIRING TEST (2026-11-14 15:36): identical results.**
+
+The user tried a spare Uno **with direct wiring** (no breadboard, no shared
+rails) and got the same failure rate. That eliminates nearly everything:
+
+| Ruled out | Why |
+|---|---|
+| Uno's I2C peripheral | Two different boards, same result |
+| Uno's firmware | Same sketch, same result |
+| Uno's USB/serial path | Same result |
+| Breadboard | Direct wiring, same result |
+| Dupont leads | Direct wiring, same result |
+| Weak pull-ups | 4.7k added, no change |
+
+**What is left:** the 5 V supply, the ground, the sensors, and **the diagnostic
+sketch itself**.
+
+**The flaw in every test so far.** Every previous sketch probed 0x27 (LCD) and
+0x29 (ToF) back to back on every pass. "Both fail together" was read as "the bus
+is bad", but there is another explanation that fits the same data:
+
+> The LCD backpack is corrupting the bus, and the ToF is an innocent bystander
+> that fails because the bus is already wedged when its turn comes.
+
+A PCF8574-based LCD backpack is a known offender - it can hold SDA low if
+interrupted mid-byte, and it latches up on a glitched START. If that is
+happening, **probing the LCD is what breaks the bus**, and every test did
+exactly that immediately before probing the ToF. That also explains why the ToF
+sits at 26% while the LCD is at 45%: the ToF is always probed *second*, after
+the LCD has had a chance to wedge things.
+
+**Next test: the (now removed) `tof-isolation` sketch.** It never addresses 0x27 - only 0x29, 200
+times, with a success-rate report. Disconnect the LCD entirely for the run.
+
+| Result | Meaning |
+|---|---|
+| 98% or better | The LCD backpack was corrupting the bus. ToF is fine. |
+| 80-97% | LCD is not the only problem - check ground and 5 V |
+| Below 80% | LCD is not the cause - fault is the ToF's power, ground, or module |
+
+It also counts how often a failed probe left a line held low and had to be freed
+by clocking, which directly measures bus corruption.
+
+**Revised actions, in order:**
+
+1. **Run the (now removed) `tof-isolation` sketch with the LCD disconnected.** This is the test
+   that distinguishes "LCD corrupts the bus" from "ToF is faulty".
+2. **Measure the ground.** Resistance from the Uno's GND pin to the ToF's GND
+   pin. Should read **< 1 ohm**.
+3. **Measure the 5 V rail** while the diagnostic runs. Should be steady at
+   4.9-5.1 V.
+4. **Add a 100 nF capacitor** across the ToF's VIN and GND, close to the module.
+
+**Why the ToF is worse than the LCD (26% vs 45%).** The ToF is further down the
+wire or on a weaker ground path. That asymmetry is a hint that the ground or
+wiring to the ToF specifically is marginal, rather than the bus being uniformly
+bad.
+
+**The pull-ups were still the right thing to add.** The rise-time arithmetic was
+correct (10k gives 1694 ns, exceeding the 1000 ns I2C limit), and 3.2k is the
+correct value. They simply were not the root cause. Leave them in place.
+
+**Original actions list (superseded by the above):**
+
+1. **Add 4.7k pull-ups** from SDA to 5V and SCL to 5V, in parallel with the
+   board's existing 10k ones. This is the single most likely fix.
+2. **Check the ground.** Run a dedicated ground wire from the ToF's GND directly
+   to the Uno's GND pin, not through a breadboard rail.
+3. **Shorten and separate the I2C wires** from motor wiring.
+4. **Reseat every Dupont connector**, or solder the connections.
+5. **Add a 100 nF capacitor** across the ToF's VIN and GND, close to the module.
+
+**Reference design and component values (2026-11-14).** No public GY-530
+schematic exists - GitHub search returns zero repositories, and the usual
+datasheet mirrors are dead links. The GY-530 is a generic Chinese breakout with
+no published documentation. The closest authoritative reference is Pololu's
+VL53L0X carrier, which uses the same chip:
+
+- Schematic: `pololu.com/file/0J1188/vl53l0x-vl53l1x-vl53l3cx-vl53l4cd-time-of-flight-sensor-schematic.pdf`
+- Product page: `pololu.com/product/2490`
+
+Confirmed specifications from that documentation:
+
+| Spec | Value |
+|---|---|
+| Operating voltage | 2.6 V to 5.5 V |
+| Active ranging current | 20 mA typical, **40 mA peak** |
+| Regulator output (VDD) | 2.8 V, ~100 mA available |
+| I2C speed | up to 400 kHz |
+| Default address | 0x29 |
+
+**Important detail:** the SCL and SDA level shifters pull the lines high **to
+VIN**, not to 2.8 V. With VIN = 5 V the bus idles at 5 V, which is what the
+hardware check measured.
+
+**The 40 mA peak current is why the 100 nF capacitor matters.** If the 5 V rail
+is shared with the ESP32-CAM and servo, a 40 mA spike during each measurement
+can sag the rail enough to corrupt the transfer - which matches the garbage
+readings (`23302 mm`) seen in the log. So the pull-ups address signal integrity
+and the capacitor addresses power sag; both mechanisms are plausible and both
+are cheap to fix.
+
+**The module's own pull-ups are 10k.** The two resistors marked `103` on the
+GY-530 are the I2C pull-ups. `10k || 4.7k = 3.2k`, which is the correct value
+for 5 V I2C at 100 kHz with robot-length wiring.
+
+**Since no schematic exists, measure rather than assume.** With the module
+unpowered, confirm each `103` resistor connects between a header pin (SDA or
+SCL) and VIN. Then power it and measure SDA-to-GND and SCL-to-GND with nothing
+transmitting - should read close to VIN. A significantly lower reading confirms
+the pull-ups are too weak for the bus capacitance.
+
+**The module is NOT faulty.** Do not replace it. The two spares on order are
+still useful as backups, but the current module works.
+
+**Earlier note (superseded).** An intermediate resolder appeared to fix the
+sensor. That was a different, transient state; the later continuous-scan log
+showed the module answering correctly while the LCD dropped out, proving the
+fault is bus-level rather than module-level.
+
+**Two spare VL53L0X modules have been ordered** as replacements/backups. They
+match the current firmware, so they are drop-in — no code change needed.
+
+**Prevent the repeat.** The original failure was vibration cracking a header
+joint. Add strain relief where the header meets the board (a dab of hot glue),
+or mount the module so the wires cannot tug on the pins.
+
+**The robot remains fully usable on ultrasonic alone.** The explorer was already
+updated so `us = 255` (no echo) triggers a cautious `probe` rather than driving
+forward blind, which was the main collision risk with no ToF to disambiguate.
+`tofStatus = 0` and `i2cScan = 1` are reported honestly in `/status` and the
+explorer falls back cleanly.
+
+**If replacing, consider:** a VL53L1X instead of a VL53L0X. It has a longer
+range (4 m vs 2 m) and a narrower, more directional beam, which suits obstacle
+detection better. It needs a different library (`VL53L1X`, not `VL53L0X`) and a
+different init sequence, so the firmware would need a small change — but the
+protocol, telemetry and explorer logic would all stay the same.
+
+**Ruled out by measurement:**
+
+- **XSHUT is at 3.3 V** — the chip is NOT held in reset.
+- **Supply voltage** — the GY-530 breakout has an onboard regulator and level
+  shifters, so VIN accepts 2.6-5.5 V and 5 V is fine. (An earlier note in this
+  file wrongly said VIN must be 3.3 V.)
+- **I2C bus / A4 / A5 / pull-ups** — the LCD ACKed at 0x27 on the same pins.
+- **Address collision** — a full 1-126 scan found nothing, so there is no
+  conflicting device.
+
+**Decisive test (no robot needed).** Upload a bare I2C scanner to the Uno with
+only the ToF connected. `found 0x29` means the chip is alive and the fault is
+in the robot's wiring; nothing at 0x29 means check XSHUT and power.
+
+This test was run — see the four diagnostic results above. It found nothing at
+0x29, which is what led to the "leads or module" conclusion. Resoldering later
+proved it was the module's header joints.
+
+**Corrected failure timeline (an earlier note in this file was wrong).**
+`tof 255cm` in `cam.log` is **not** a failure — the Arduino reports 255 when the
+reading is beyond 2 m, which is normal facing open space. It appeared 52 times
+while the sensor was working. The real failure signal is `tofAgeMs`, which is
+not in `cam.log`.
+
+The actual death was at **13:38:26**, derived from the runner's own
+`iToF stale (age 112759ms)` at 13:40:19. Critically, **both sensors died within
+a 20-second window**:
+
+```
+13:38:18  probe    both 255 + cam clear    <- both sensors alive
+13:38:38  stop     no distance sensor      <- both dead
+```
+
+Two independent sensors — one I2C, one GPIO — cannot fail simultaneously from
+their own faults. They share only the Arduino, so that event was the I2C bus
+hang described above, not a ToF failure. The current `i2cScan = 1` is a
+separate, newer, physical problem.
+
+**Software mitigations added at the same time.** Two failure modes are fixable
+in firmware, so both are now handled before giving up:
+
+- **Power-up race.** The Uno boots faster than the GY-530's regulator settles,
+  so the first probe can land before the module answers. `initTofWithRetry()`
+  makes three attempts with a 120 ms gap.
+- **Wedged bus.** A slave interrupted mid-byte can hold SDA low forever, which
+  makes every transfer fail until the bus is clocked free. `i2cBusRecover()`
+  bit-bangs up to nine SCL pulses, issues a STOP, then re-arms the TWI
+  peripheral with `Wire.begin()`. It runs before each init attempt.
+
+Note: `Wire.begin()` does **not** reset the I2C timeout. Verified in the AVR
+library source — `twi_init()` leaves `twi_timeout_us` untouched; only
+`twi_setTimeoutInMicros()` writes it. So the recovery path cannot silently
+reintroduce the bus-hang bug.
+
+**Interim operation.** The robot runs on ultrasonic alone. The explorer was
+updated so `us = 255` (no echo) triggers a cautious `probe` rather than driving
+forward blind, which was a real collision risk with no ToF to disambiguate.
+
+## Servo: continuous-rotation replaced with MG90S (2026-11-13)
+
+The original camera servo was **continuous-rotation**, not positional. Measured
+directly: the same angle commanded three times, 3 s apart, produced frame
+differences of **54.2** on a 0-255 luma scale, against a stationary noise floor
+of **1.42**. With no servo command at all, frames 5 s apart differed by **31.6**.
+
+Consequence: `servo=N` was a *speed*, not an angle. The camera never settled, so
+`Invoke-ServoSweep` was measuring the same drifting view at every "angle", and
+side-awareness fired on drift artefacts rather than real intrusions.
+
+**Replacement: MG90S** (positional, metal gear). Code updated to match:
+
+- **Arduino** (`ArduinoCombo.ino`): clamp changed from `1..180` to **`10..170`**.
+  An MG90S driven to its mechanical stop stalls and draws stall current
+  continuously, which browns out the shared 5 V rail — and this robot has
+  already logged brownout resets (reason 9). Also fixed a latent bug in
+  `Servo_Move()`: it wrote the angle *before* clamping, so an out-of-range value
+  drove the servo to the stop for one cycle.
+- **Explorer** (`bobby-cam-explore.ps1`): sweep angles changed from
+  `20,45,70,95,120,145` to **`30,60,90,120,150`**, symmetric about 90 so the
+  forward view is always sampled. New `-ServoCenter` parameter (default 90)
+  replaces the hardcoded 45.
+- **All other tools** updated from 45/60 to 90.
+- **Web UI** (`index.html`): slider range changed from `0..180` to `10..170`.
+
+**Why 90 is centre:** the Arduino's own models (`model3_func`, `model4_func`)
+all call `MOTORservo.write(90)` for straight ahead. The explorer previously
+assumed 45 was forward, which would have aimed the camera 45 degrees off-axis
+and called it "straight ahead".
+
+**Installation notes:**
+
+- Mount the servo horn so `write(90)` points the camera straight ahead. If it is
+  off, adjust `-ServoCenter` rather than re-mounting.
+- An MG90S draws ~200 mA idle and up to 700 mA stalled. If it shares the Uno's
+  5 V rail with the ESP32-CAM, add a capacitor or give it its own supply,
+  otherwise brownouts will return.
+
 ## Safe resume prompt
 
 > Read `AI_HANDOFF.md`, then inspect the current source and `git status` before

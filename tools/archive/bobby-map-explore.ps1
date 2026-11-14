@@ -99,7 +99,7 @@ function Save-State($state) {
 Write-Log "=== HEADING-MAP EXPLORER START ==="
 Write-Log "duration=${DurationMin}min stop<${StopCm}cm speed=$Speed scanSteps=$ScanSteps"
 
-Send-Cmd 'servo' '60'
+Send-Cmd 'servo' '90'
 Send-Cmd 'speed' "$Speed"
 Send-Cmd 'flash' '0'
 Send-Cmd 'quality' '10'

@@ -35,10 +35,20 @@ param(
     [int]$SweepEveryMoves = 4,
     [int]$MaxRecoverAttempts = 10,
     [int]$MinRssi = -85,
-    [string]$OutDir = "$env:TEMP\bobby-auto"
+    # Default to a dated folder inside the repo so run data survives %TEMP%
+    # cleanup. runs/ is gitignored, so this never gets committed.
+    [string]$OutDir = "",
+    # Saved learn.json to start from when the run folder has none. Lets a new
+    # run reuse what a previous run learned about the room.
+    [string]$SeedModel = ""
 )
 
 $ErrorActionPreference = 'Continue'
+
+if ([string]::IsNullOrWhiteSpace($OutDir)) {
+    $repoRoot = Split-Path $PSScriptRoot -Parent
+    $OutDir = Join-Path $repoRoot ("runs\" + (Get-Date).ToString('yyyy-MM-dd-HHmm'))
+}
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 $autoLog = Join-Path $OutDir 'auto.log'
 $explorer = Join-Path $PSScriptRoot 'bobby-cam-explore.ps1'
@@ -62,7 +72,7 @@ function Get-Status {
 # detected reboot, because the robot forgets them on power loss.
 function Initialize-Robot {
     Send-Cmd 'car' '3'
-    Send-Cmd 'servo' '45'
+    Send-Cmd 'servo' '90'
     Send-Cmd 'speed' "$Speed"
     Send-Cmd 'quality' '10'
     Send-Cmd 'fps' '10'
@@ -145,11 +155,13 @@ try {
         }
 
         # Run one session. The explorer handles its own stop-on-exit.
+        # Its OutDir is the run folder, so frames, cam.log and learn.json all
+        # land next to auto.log instead of in %TEMP%.
         try {
             & $explorer -Ip $Ip -DurationMin $thisSession -Speed $Speed `
                 -BurstMs $BurstMs -SpinMs $SpinMs -ReverseMs $ReverseMs `
                 -UltrasonicFloorCm $UltrasonicFloorCm -SweepEveryMoves $SweepEveryMoves `
-                -OutDir "$env:TEMP\bobby-cam" 2>&1 | ForEach-Object {
+                -OutDir $OutDir -SeedModel $SeedModel 2>&1 | ForEach-Object {
                     Add-Content -Path $autoLog -Value "    $_"
                 }
             $failures = 0
@@ -187,7 +199,7 @@ finally {
     } else {
         Write-Auto "=== END: sessions=$session elapsed=$([math]::Round($sw.Elapsed.TotalMinutes,0))min (robot unreachable) ==="
     }
-    $modelPath = "$env:TEMP\bobby-cam\learn.json"
+    $modelPath = Join-Path $OutDir 'learn.json'
     if (Test-Path $modelPath) {
         Write-Auto "final model: $(Get-Content -Raw $modelPath)"
     }

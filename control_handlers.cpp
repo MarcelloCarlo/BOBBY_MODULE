@@ -33,6 +33,8 @@ extern uint8_t getUltrasonicDistanceCm();
 extern uint32_t getUltrasonicAgeMillis();
 extern uint8_t getTofDistanceCm();
 extern uint32_t getTofAgeMillis();
+extern uint8_t getTofStatus();
+extern uint8_t getI2cScan();
 
 // Motor direction values and App protocol commands come from the shared
 // BobbyProtocol library so the ESP32 and Arduino sides cannot drift apart.
@@ -408,9 +410,11 @@ esp_err_t status_handler(httpd_req_t *req) {
   APPEND_JSON(",\"ultrasonicCm\":%u,\"ultrasonicAgeMs\":%lu",
               (unsigned)getUltrasonicDistanceCm(),
               (unsigned long)getUltrasonicAgeMillis());
-  APPEND_JSON(",\"tofCm\":%u,\"tofAgeMs\":%lu",
+  APPEND_JSON(",\"tofCm\":%u,\"tofAgeMs\":%lu,\"tofStatus\":%u,\"i2cScan\":%u",
               (unsigned)getTofDistanceCm(),
-              (unsigned long)getTofAgeMillis());
+              (unsigned long)getTofAgeMillis(),
+              (unsigned)getTofStatus(),
+              (unsigned)getI2cScan());
 
   #undef APPEND_JSON
 
