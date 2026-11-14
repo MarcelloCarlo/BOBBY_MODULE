@@ -18,8 +18,63 @@ has been uploaded to either board.
   `C:\Users\Vendor\Documents\Arduino\libraries\BobbyProtocol\`. Both sketches
   include it, so it is a dependency of this repository rather than a copy
   inside it. Keep the two sides in sync through that one file.
+- WiFi credentials: `secrets.h` (gitignored). `secrets.example.h` is the
+  committed template. See "WiFi credentials" below.
 - Latest repository commit when this note was created: `fea2d6e` (`Tuned for the new ESP32`); worktree was clean.
 - Do not copy Wi-Fi credentials into this note or into prompts.
+
+## WiFi credentials
+
+Credentials are **not** in the source. They live in `secrets.h`, which is
+gitignored, and are pulled in by both `5.2_ESP32Cam_WIFI_Web.ino` and
+`CameraWebServer.cpp`.
+
+**First-time setup on a fresh clone:**
+
+```
+copy secrets.example.h secrets.h
+```
+
+Then edit `secrets.h` and fill in the real values:
+
+| Macro | Meaning |
+|---|---|
+| `WIFI_STA_SSID` / `WIFI_STA_PASSWORD` | home/lab network the robot joins |
+| `WIFI_AP_SSID` / `WIFI_AP_PASSWORD` | access point the robot creates (password >= 8 chars) |
+| `WIFI_HOSTNAME` | mDNS / DHCP hostname |
+
+If `secrets.h` is missing the build fails immediately with
+`fatal error: secrets.h: No such file or directory` at the `#include` line, so
+a fresh clone cannot silently compile with blank credentials.
+
+**Why macros, not `const char *`:** a `const` at file scope has internal
+linkage in C++, so defining one in a header included by two translation units
+creates two separate copies. Macros have no linkage and cannot collide.
+
+**This fixed a real duplication bug.** The credentials were previously
+hardcoded in *both* files, with different variable names (`st_ssid` in the
+`.ino`, `sta_ssid` in `CameraWebServer.cpp`). Changing the password in one
+place left the other stale, and the two could disagree about which network the
+robot joined.
+
+**History was rewritten (2026-11-14).** The old credentials had been committed
+in five commits. `git filter-repo` replaced them with the macro names across
+all history, and `build/` (which contained compiled binaries with the strings
+embedded) was purged entirely. Every commit hash changed, and the rewritten
+history was force-pushed to `origin/main` and the `initial` tag.
+
+Verification after the rewrite: all 233 refs scanned, zero matches for any of
+the four credential strings; the old commits are unreachable and pruned.
+
+Two consequences worth knowing:
+
+- **Any other clone of this repository is now divergent.** It must be
+  re-cloned, or reset with `git fetch origin && git reset --hard origin/main`.
+  Pushing from an old clone would reintroduce the credentials.
+- **A pre-rewrite backup bundle still exists** at
+  `C:\Users\Vendor\bobby-repo-backup-20261114-182801.bundle`. It contains the
+  old history *including the credentials*. Delete it once you are satisfied
+  the rewrite is correct.
 
 ## Current implementation in source
 
