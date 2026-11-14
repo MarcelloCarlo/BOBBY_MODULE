@@ -48,17 +48,20 @@ param(
     [int]$LcdEverySec = 45,
     [double]$MeanDropThreshold = 20.0,
     [double]$StdDropThreshold = 10.0,
-    [double]$EdgeMinPct = 2.0,
-    [double]$StdMin = 15.0,
-    [double]$NearFarMin = 1.05,
+    # NOTE: the old -EdgeMinPct / -StdMin / -NearFarMin knobs were removed on
+    # 2026-11-14. The classifier is nearest-centroid over the learned clusters,
+    # so there is no single threshold to tune; adjust the model instead
+    # (runs/learn-seed.json) or re-measure with bobby-map-analyze.ps1.
     [double]$DarkSceneMean = 60.0,
     [int]$UltrasonicFloorCm = 45,
     [int]$SweepEveryMoves = 4,
     [int]$ReverseMs = 400,
-    # Positional servo centre. 90 matches the Arduino's own models, which all
-    # call MOTORservo.write(90) for straight ahead. Change this if the servo
-    # horn is mounted off-centre.
-    [int]$ServoCenter = 90,
+    # Camera angle. MEASURED on this robot (2026-11-14): only 40-45 sees the
+    # floor filling the measurement window. 60+ points at furniture or the
+    # ceiling, which reads as "blocked" and stops the robot moving. 90 is
+    # mechanically centred but points at the ceiling here, so it is NOT the
+    # useful angle. See the servo table in AI_HANDOFF.md.
+    [int]$ServoCenter = 42,
     [double]$SideDropThreshold = 12.0,
     [int]$SteerCooldownSec = 6,
     [int]$StuckMoveCm = 3,
@@ -141,6 +144,10 @@ $model = [pscustomobject]@{
     blockStd  = $null
     clearN    = 0
     blockN    = 0
+    # Brightness centroids. Optional: models written before 2026-11-14 do not
+    # have them, in which case the classifier falls back to edge/std only.
+    clearBright = $null
+    blockBright = $null
 }
 
 if ($ResetModel -and (Test-Path $learnPath)) {
@@ -168,80 +175,109 @@ if (-not (Test-Path $learnPath) -and $SeedModel -and (Test-Path $SeedModel)) {
 if (Test-Path $learnPath) {
     try {
         $saved = Get-Content -Raw $learnPath | ConvertFrom-Json
-        $model.clearMean = $saved.clearMean
+        # The seed file uses explicit clearEdge/blockEdge names because
+        # clearMean/blockMean are ambiguous: in this script they hold EDGE
+        # density, but in the seed file "Mean" means BRIGHTNESS. Reading the
+        # seed's brightness into clearMean would make the edge threshold
+        # nonsense (it would land at ~81%, so every frame reads blocked).
+        if ($null -ne $saved.clearEdge) {
+            $model.clearMean = $saved.clearEdge
+            $model.blockMean = $saved.blockEdge
+            $model.clearBright = $saved.clearMean
+            $model.blockBright = $saved.blockMean
+        }
+        else {
+            $model.clearMean = $saved.clearMean
+            $model.blockMean = $saved.blockMean
+            if ($null -ne $saved.clearBright) { $model.clearBright = $saved.clearBright }
+            if ($null -ne $saved.blockBright) { $model.blockBright = $saved.blockBright }
+        }
         $model.clearStd = $saved.clearStd
-        $model.blockMean = $saved.blockMean
         $model.blockStd = $saved.blockStd
         $model.clearN = [int]$saved.clearN
         $model.blockN = [int]$saved.blockN
-        Write-Log "loaded learned model: clear(m=$($model.clearMean) s=$($model.clearStd) n=$($model.clearN)) block(m=$($model.blockMean) s=$($model.blockStd) n=$($model.blockN))"
+        Write-Log "loaded learned model: clear(e=$($model.clearMean) s=$($model.clearStd) b=$($model.clearBright) n=$($model.clearN)) block(e=$($model.blockMean) s=$($model.blockStd) b=$($model.blockBright) n=$($model.blockN))"
     }
     catch { Write-Log "WARN: learn.json unreadable; starting fresh" }
 }
 
 function Save-Model {
-    try { $model | ConvertTo-Json | Set-Content -Path $learnPath -Encoding UTF8 }
+    try {
+        # Write unambiguous field names so the file can be read back by any
+        # tool: clearEdge/blockEdge are EDGE density, clearMean/blockMean are
+        # BRIGHTNESS. The in-memory names are kept for compatibility with the
+        # rest of this script.
+        $out = [pscustomobject]@{
+            clearEdge   = $model.clearMean
+            clearStd    = $model.clearStd
+            clearMean   = $model.clearBright
+            blockEdge   = $model.blockMean
+            blockStd    = $model.blockStd
+            blockMean   = $model.blockBright
+            clearN      = $model.clearN
+            blockN      = $model.blockN
+            edgeScale   = 11.5
+            stdScale    = 9.2
+            meanScale   = 38.8
+            servo       = $ServoCenter
+            measuredAt  = (Get-Date).ToString('yyyy-MM-dd')
+        }
+        $out | ConvertTo-Json | Set-Content -Path $learnPath -Encoding UTF8
+    }
     catch { Write-Log "WARN: could not save learn.json" }
 }
 
-# Active decision thresholds. Refreshed from the model after every update so
-# Test-Blocked always uses the current values.
+# Model readiness. The classifier is nearest-centroid, so there is no threshold
+# to derive; this only reports whether the clusters have enough samples to be
+# trusted, which the log line uses.
 $script:thr = $null
 
 # Exponential moving average: newer observations matter more, but the model
 # does not thrash on a single odd frame.
-function Update-Cluster([string]$kind, [double]$mean, [double]$std) {
+function Update-Cluster([string]$kind, [double]$mean, [double]$std, [double]$bright = -1) {
     $alpha = 0.25
     if ($kind -eq 'clear') {
         if ($null -eq $model.clearMean) {
             $model.clearMean = $mean; $model.clearStd = $std
+            if ($bright -ge 0) { $model.clearBright = $bright }
         } else {
             $model.clearMean = [math]::Round((1 - $alpha) * $model.clearMean + $alpha * $mean, 1)
             $model.clearStd = [math]::Round((1 - $alpha) * $model.clearStd + $alpha * $std, 1)
+            if ($bright -ge 0) {
+                $model.clearBright = if ($null -eq $model.clearBright) { $bright }
+                                     else { [math]::Round((1 - $alpha) * $model.clearBright + $alpha * $bright, 1) }
+            }
         }
         $model.clearN = [int]$model.clearN + 1
     }
     else {
         if ($null -eq $model.blockMean) {
             $model.blockMean = $mean; $model.blockStd = $std
+            if ($bright -ge 0) { $model.blockBright = $bright }
         } else {
             $model.blockMean = [math]::Round((1 - $alpha) * $model.blockMean + $alpha * $mean, 1)
             $model.blockStd = [math]::Round((1 - $alpha) * $model.blockStd + $alpha * $std, 1)
+            if ($bright -ge 0) {
+                $model.blockBright = if ($null -eq $model.blockBright) { $bright }
+                                     else { [math]::Round((1 - $alpha) * $model.blockBright + $alpha * $bright, 1) }
+            }
         }
         $model.blockN = [int]$model.blockN + 1
     }
     Update-Thresholds
 }
 
-# Derive the decision thresholds from the learned clusters.
-#
-# The model is only trusted once both clusters have enough samples AND they are
-# actually separable. A polluted or inverted model (blockMean >= clearMean)
-# would make the robot drive straight into obstacles, so it is rejected and the
-# hardcoded defaults are used instead. This also lets a bad model self-correct:
-# while it is rejected, new labels come from the defaults, which pulls the
-# clusters back apart.
+# Report whether the learned clusters are usable. The classifier itself is
+# nearest-centroid and needs no threshold, so this is informational only.
 function Get-LearnedThresholds {
     $t = [pscustomobject]@{
-        EdgeMin = $EdgeMinPct
-        StdMin  = $StdMin
+        EdgeMin = $null
+        StdMin  = $null
         Source  = 'default'
     }
     if ($model.clearN -lt 8 -or $model.blockN -lt 8) { return $t }
     if ($null -eq $model.clearMean -or $null -eq $model.blockMean) { return $t }
-
-    # Edge density is the discriminator: open floor has tile seams, obstacles
-    # are smooth. Require a real gap before trusting the midpoint.
-    $edgeGap = $model.clearMean - $model.blockMean
-    if ($edgeGap -lt 1.5) { return $t }
-
-    $t.EdgeMin = [math]::Round(($model.clearMean + $model.blockMean) / 2, 2)
     $t.Source = 'learned'
-
-    $stdGap = $model.clearStd - $model.blockStd
-    if ($stdGap -ge 3.0) {
-        $t.StdMin = [math]::Round(($model.clearStd + $model.blockStd) / 2, 2)
-    }
     return $t
 }
 
@@ -262,7 +298,10 @@ function Update-Thresholds {
 # the value as a speed, so the camera never settles and every angle measures
 # the same drifting view.
 function Invoke-ServoSweep {
-    $angles = @(30, 60, 90, 120, 150)
+    # Sweep across the band that actually sees the floor. MEASURED: 40-45 is
+    # the only range where the floor fills the measurement window with
+    # near/far above 1. Higher angles point at furniture or the ceiling.
+    $angles = @(35, 40, 45, 50, 55)
     $results = @()
     foreach ($a in $angles) {
         Send-Cmd 'servo' "$a"
@@ -298,30 +337,42 @@ function Invoke-ServoSweep {
 function Test-Blocked($band) {
     if ($null -eq $band) { return $true }
 
-    # Thresholds come from the learned model when it is trustworthy, otherwise
-    # from the hardcoded defaults.
-    $edgeMin = if ($null -ne $script:thr) { $script:thr.EdgeMin } else { $EdgeMinPct }
-    $stdMin = if ($null -ne $script:thr) { $script:thr.StdMin } else { $StdMin }
-
-    # WEIGHTED VOTE, not a flat majority.
+    # NEAREST-CENTROID over the learned clusters.
     #
-    # Measured separability on 80 labelled frames (Cohen's d, clear vs block):
-    #   edge density  d' = 2.05   <- the real discriminator
-    #   near/far      d' = 1.42   <- useful corroboration
-    #   std dev       d' = 0.27   <- essentially noise
+    # The previous version hardcoded the SIGN of every comparison (edge below
+    # threshold => blocked, std below threshold => blocked). Measured on this
+    # robot on 2026-11-14 (8 frames per class, servo 42), that assumption is
+    # backwards:
     #
-    # A flat "2 of 3" vote let the noisy std-dev feature veto a confident edge
-    # reading, and let a single edge miss be outvoted by two weak signals.
-    # Edge alone is now sufficient; std dev can only corroborate, never decide.
-    $score = 0.0
-    $why = @()
+    #   class   edge%   std    brightness
+    #   CLEAR   11.2    29.5   100.7      open floor: bright and smooth
+    #   BLOCK   22.7    38.7    61.9      chair legs: dark and busy
+    #
+    # Open floor has LOWER edge and LOWER std than an obstacle, so the old rule
+    # called open floor "blocked" and the robot refused to move. Comparing
+    # distances to the two centroids removes the sign assumption entirely.
+    #
+    # Brightness is only used when the model has it; older models fall back to
+    # edge/std, which still separates the classes but with less margin.
+    $edgeScale = 11.5
+    $stdScale = 9.2
+    $meanScale = 38.8
 
-    if ($band.EdgePct -lt $edgeMin) { $score += 2.0; $why += "edge$($band.EdgePct)" }
-    if ($band.NearFar -lt $NearFarMin) { $score += 1.0; $why += "nf$($band.NearFar)" }
-    if ($band.StdDev -lt $stdMin) { $score += 0.5; $why += "std$($band.StdDev)" }
+    $dClear = [math]::Pow(($band.EdgePct - $model.clearMean) / $edgeScale, 2) +
+              [math]::Pow(($band.StdDev - $model.clearStd) / $stdScale, 2)
+    $dBlock = [math]::Pow(($band.EdgePct - $model.blockMean) / $edgeScale, 2) +
+              [math]::Pow(($band.StdDev - $model.blockStd) / $stdScale, 2)
 
-    $script:lastVoteDetail = if ($why.Count -gt 0) { $why -join ',' } else { 'clear' }
-    return ($score -ge 2.0)
+    if ($null -ne $model.clearBright -and $null -ne $model.blockBright) {
+        $dClear += [math]::Pow(($band.Mean - $model.clearBright) / $meanScale, 2)
+        $dBlock += [math]::Pow(($band.Mean - $model.blockBright) / $meanScale, 2)
+    }
+
+    $dClear = [math]::Sqrt($dClear)
+    $dBlock = [math]::Sqrt($dBlock)
+
+    $script:lastVoteDetail = "dC$([math]::Round($dClear,2))/dB$([math]::Round($dBlock,2))"
+    return ($dBlock -lt $dClear)
 }
 
 # Grab a frame to a temp file and return the path, or $null on failure.
@@ -549,7 +600,7 @@ Write-Log "  (samples: $(($samples | ForEach-Object { "e$($_.EdgePct)/s$($_.StdD
 
 # Resolve the decision thresholds now that the saved model is loaded.
 Update-Thresholds
-Write-Log "thresholds: edge<$($script:thr.EdgeMin)% std<$($script:thr.StdMin) (source=$($script:thr.Source))"
+Write-Log "classifier: nearest-centroid over edge/std/brightness (model=$($script:thr.Source))"
 
 # ---------------------------------------------------------------------------
 # Side-awareness baseline
@@ -874,9 +925,9 @@ try {
                 if ($afterBand) {
                     $stillClear = -not (Test-Blocked $afterBand)
                     if ($stillClear) {
-                        Update-Cluster 'clear' $afterBand.EdgePct $afterBand.StdDev
+                        Update-Cluster 'clear' $afterBand.EdgePct $afterBand.StdDev $afterBand.Mean
                     } else {
-                        Update-Cluster 'block' $afterBand.EdgePct $afterBand.StdDev
+                        Update-Cluster 'block' $afterBand.EdgePct $afterBand.StdDev $afterBand.Mean
                     }
                 }
                 Remove-Item $after -Force -ErrorAction SilentlyContinue
@@ -988,7 +1039,7 @@ try {
             # nothing about what the floor band looks like, and recording it
             # anyway is what polluted the block cluster until blockMean rose
             # above clearMean and inverted the discriminator.
-            if ($band -and $camBlocked) { Update-Cluster 'block' $band.EdgePct $band.StdDev }
+            if ($band -and $camBlocked) { Update-Cluster 'block' $band.EdgePct $band.StdDev $band.Mean }
 
             # ---- ESCAPE: reverse a little, then turn away ----
             # Backing off first gives clearance so the turn does not scrape
@@ -1050,7 +1101,7 @@ try {
         if (($sw.Elapsed.TotalSeconds - $lastLogAt) -ge 20) {
             $lastLogAt = $sw.Elapsed.TotalSeconds
             $learned = if ($model.clearN -ge 3 -and $model.blockN -ge 3) {
-                "clear(m$($model.clearMean)/s$($model.clearStd)) block(m$($model.blockMean)/s$($model.blockStd)) thr=$($script:thr.Source)"
+                "clear(e$($model.clearMean)/s$($model.clearStd)/b$($model.clearBright)) block(e$($model.blockMean)/s$($model.blockStd)/b$($model.blockBright)) model=$($script:thr.Source)"
             } else { "learning ($($model.clearN) clear / $($model.blockN) block)" }
             Write-Log ("t={0,5:N0}s {1,-8} {2,-24} fwd={3} avoid={4} steer={5} stuck={6} blind={7} rearX={8} usReuse={9} | {10}" -f `
                 $sw.Elapsed.TotalSeconds, $action, $reason, $totalForward, $totalAvoid, $totalSteer, $totalUnstuck, $totalBlind, $totalRearBlocked, $usStaleReuse, $learned)

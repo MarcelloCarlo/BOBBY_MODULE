@@ -9,9 +9,15 @@ has been uploaded to either board.
 ## Project
 
 - Workspace/repository: `5.2_ESP32Cam_WIFI_Web` (ESP32-CAM web/camera firmware).
-- ESP32 sketch: `5.2_ESP32Cam_WIFI_Web.ino`.
-- Arduino sketch: `C:\Users\Vendor\Documents\Arduino\Robot APP And Web Code\Arduino Combo\ArduinoCombo\ArduinoCombo.ino`
-  (outside this repository).
+- ESP32 sketch: `5.2_ESP32Cam_WIFI_Web.ino` (repository root).
+- Arduino sketch: `arduino/ArduinoCombo/ArduinoCombo.ino` (in this repository).
+  It lives in its own subfolder because the Arduino IDE concatenates every
+  `.ino` in a sketch folder — putting it beside `5.2_ESP32Cam_WIFI_Web.ino`
+  would merge the two firmwares into one broken sketch.
+- Shared protocol header: `BobbyProtocol.h`, installed as an Arduino library at
+  `C:\Users\Vendor\Documents\Arduino\libraries\BobbyProtocol\`. Both sketches
+  include it, so it is a dependency of this repository rather than a copy
+  inside it. Keep the two sides in sync through that one file.
 - Latest repository commit when this note was created: `fea2d6e` (`Tuned for the new ESP32`); worktree was clean.
 - Do not copy Wi-Fi credentials into this note or into prompts.
 
@@ -316,6 +322,72 @@ analysis as tie-breaker.
    `SteerCooldownSec = 6` cooldown.
 4. **`[int]$TotalHours` truncated decimals**, so `-TotalHours 0.07` became 0
    and the auto-runner exited immediately. Changed to `[double]`.
+
+### The classifier was inverted (fixed 2026-11-14)
+
+This was the single biggest cause of "Bobby refuses to move". Every tool
+compared features against a threshold and treated *below* as blocked:
+
+```powershell
+if ($band.EdgePct -lt $edgeMin) { $score += 2.0 }   # WRONG
+```
+
+Measured on this robot (8 frames per class, servo 42, under the dining table):
+
+| class | edge% | std | brightness | what it is |
+|---|---|---|---|---|
+| CLEAR | 11.2 (11.1–11.4) | 29.5 | 100.7 | open floor: bright and smooth |
+| BLOCK | 22.7 (22.3–23.3) | 38.7 | 61.9 | chair legs: dark and busy |
+
+Open floor has the **lower** edge and the **higher** brightness. The old rule
+therefore labelled open floor as blocked, and the robot sat still on clear
+tiles. The earlier model (`clearMean 45.4 / blockMean 12.1`) was trained at
+servo 90, which pointed the camera at the ceiling — that is why its edge
+relationship was the opposite of reality.
+
+All four tools now use **nearest-centroid** over edge/std/brightness, which has
+no sign assumption:
+
+```powershell
+$dClear = sqrt(((edge-clearEdge)/edgeScale)^2 + ((std-clearStd)/stdScale)^2 + ((mean-clearMean)/meanScale)^2)
+$dBlock = sqrt(((edge-blockEdge)/edgeScale)^2 + ((std-blockStd)/stdScale)^2 + ((mean-blockMean)/meanScale)^2)
+blocked = $dBlock -lt $dClear
+```
+
+Validated 16/16 on the labelled set with wide margins (dC ≈ 0.02 vs dB ≈ 1.7).
+Scales are the observed class separations: `edgeScale 11.5`, `stdScale 9.2`,
+`meanScale 38.8`.
+
+**Model file schema.** `runs/learn-seed.json` uses unambiguous names because
+`clearMean` was overloaded: in `bobby-cam-explore.ps1` it held *edge density*,
+but in the seed file `Mean` means *brightness*. Reading the seed's brightness
+into `clearMean` produced `EdgeMin = 81.3`, so every frame read blocked.
+
+| field | meaning |
+|---|---|
+| `clearEdge` / `blockEdge` | edge density % |
+| `clearStd` / `blockStd` | luminance std dev |
+| `clearMean` / `blockMean` | brightness (0–255) |
+| `edgeScale` / `stdScale` / `meanScale` | per-feature normalisation |
+
+`bobby-cam-explore.ps1` keeps its internal `clearMean` = edge for compatibility
+but reads and writes the unambiguous names at the file boundary.
+
+### Other bugs fixed 2026-11-14
+
+- **LCD line 2 was shifted one column.** `Set-Lcd` inserted `\n` at index 16,
+  but the Arduino's `lcdRender()` splits at a *fixed* offset of 16 and the
+  ESP32's `handleLcdTextCmd()` replaces every char outside 32–126 with a space.
+  The newline became a space and pushed line 2 right. Now sends exactly 32
+  printable chars with no separator.
+- **A 5-minute run ended at 2.4 minutes.** The main loop had `try`/`finally`
+  but no `catch`, so one `Copy-Item` race (the stream reader prunes frames
+  every 20) aborted the whole session. Added the `catch` and guarded the copy
+  with `Test-Path`.
+- **`bobby-map-analyze.ps1` could never adopt a refined model.** Its gate
+  required `edgeGap >= 1.5`, but the gap is *negative* (−11.46) because clear
+  has the lower edge. Now requires a real separation in any one feature
+  (`|edge| >= 1.5` or `|std| >= 3.0` or `|mean| >= 5.0`).
 
 ### Motor directions
 
@@ -920,8 +992,8 @@ side-awareness fired on drift artefacts rather than real intrusions.
   drove the servo to the stop for one cycle.
 - **Explorer** (`bobby-cam-explore.ps1`): sweep angles changed from
   `20,45,70,95,120,145` to **`30,60,90,120,150`**, symmetric about 90 so the
-  forward view is always sampled. New `-ServoCenter` parameter (default 90)
-  replaces the hardcoded 45.
+  forward view is always sampled. New `-ServoCenter` parameter replaces the
+  hardcoded 45.
 - **All other tools** updated from 45/60 to 90.
 - **Web UI** (`index.html`): slider range changed from `0..180` to `10..170`.
 
@@ -929,6 +1001,27 @@ side-awareness fired on drift artefacts rather than real intrusions.
 all call `MOTORservo.write(90)` for straight ahead. The explorer previously
 assumed 45 was forward, which would have aimed the camera 45 degrees off-axis
 and called it "straight ahead".
+
+**Correction (2026-11-14): the camera is mounted tilted, so 90 is NOT the
+useful angle.** 90 is mechanically centred, but on this chassis it points at
+the ceiling. Measured by sweeping the servo while stationary on open floor:
+
+| servo | edge% | std | near/far | what the camera sees |
+|---|---|---|---|---|
+| 40 | 33.8 | 25.1 | 1.23 | floor fills the lower frame — **best** |
+| 45 | 33.8 | 25.2 | 1.23 | floor fills the lower frame — **best** |
+| 50 | 32.6 | 26.7 | 0.87 | floor + furniture legs |
+| 55 | 30.8 | 28.3 | 1.25 | floor + furniture legs |
+| 60 | 25.3 | 26.3 | 0.88 | desk and a person |
+| 70 | 21.8 | 25.5 | 0.88 | desk and a person |
+| 80 | 16.4 | 29.1 | 0.59 | ceiling |
+| 90 | 13.2 | 23.3 | 0.68 | ceiling |
+
+`ServoCenter` is now **42** in both explorers, and the sweep is
+`@(35,40,45,50,55)`. At 90 the camera saw the ceiling, which is why the model
+trained at that angle had its edge relationship inverted (see "The classifier
+was inverted" above). If the camera is ever re-mounted, re-run this sweep
+before trusting any learned model.
 
 **Installation notes:**
 

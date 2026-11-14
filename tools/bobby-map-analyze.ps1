@@ -109,22 +109,49 @@ if (Test-Path $learnPath) {
     try { $model = Get-Content -Raw $learnPath | ConvertFrom-Json } catch { }
 }
 
-$edgeMin = 2.0
-$stdMin = 15.0
-$nearFarMin = 1.05
+$clearEdge = 11.2; $clearStd = 29.5; $clearMean = 100.7
+$blockEdge = 22.7; $blockStd = 38.7; $blockMean = 61.9
+$edgeScale = 11.5; $stdScale = 9.2; $meanScale = 38.8
+$modelSource = 'measured defaults (2026-11-14)'
+
 if ($model -and $model.clearN -ge 8 -and $model.blockN -ge 8) {
-    $gap = $model.clearMean - $model.blockMean
-    if ($gap -ge 1.5) {
-        $edgeMin = [math]::Round(($model.clearMean + $model.blockMean) / 2, 2)
-        if (($model.clearStd - $model.blockStd) -ge 3.0) {
-            $stdMin = [math]::Round(($model.clearStd + $model.blockStd) / 2, 2)
-        }
+    # Accept both schemas: the seed file uses clearEdge/blockEdge for EDGE
+    # density and clearMean/blockMean for BRIGHTNESS, while older learn.json
+    # files use clearMean/blockMean for edge density.
+    if ($null -ne $model.clearEdge) {
+        $clearEdge = [double]$model.clearEdge; $clearStd = [double]$model.clearStd; $clearMean = [double]$model.clearMean
+        $blockEdge = [double]$model.blockEdge; $blockStd = [double]$model.blockStd; $blockMean = [double]$model.blockMean
     }
+    else {
+        $clearEdge = [double]$model.clearMean; $clearStd = [double]$model.clearStd
+        $blockEdge = [double]$model.blockMean; $blockStd = [double]$model.blockStd
+        $clearMean = $null; $blockMean = $null
+    }
+    if ($null -ne $model.edgeScale) { $edgeScale = [double]$model.edgeScale }
+    if ($null -ne $model.stdScale) { $stdScale = [double]$model.stdScale }
+    if ($null -ne $model.meanScale) { $meanScale = [double]$model.meanScale }
+    $modelSource = 'learned'
+}
+
+# Nearest-centroid, matching the explorers. The old rule treated "edge below
+# threshold" as blocked, but measured on this robot open floor has the LOWER
+# edge (11.2%) and HIGHER brightness (100.7) than an obstacle (22.7% / 61.9),
+# so that rule labelled open floor as blocked.
+function Test-Blocked($b) {
+    $dClear = [math]::Pow(($b.EdgePct - $clearEdge) / $edgeScale, 2) +
+              [math]::Pow(($b.StdDev - $clearStd) / $stdScale, 2)
+    $dBlock = [math]::Pow(($b.EdgePct - $blockEdge) / $edgeScale, 2) +
+              [math]::Pow(($b.StdDev - $blockStd) / $stdScale, 2)
+    if ($null -ne $clearMean -and $null -ne $blockMean) {
+        $dClear += [math]::Pow(($b.Mean - $clearMean) / $meanScale, 2)
+        $dBlock += [math]::Pow(($b.Mean - $blockMean) / $meanScale, 2)
+    }
+    return ([math]::Sqrt($dBlock) -lt [math]::Sqrt($dClear))
 }
 
 Write-Out "=== BOBBY MAP ANALYSIS ==="
 Write-Out "frames: $FrameDir"
-Write-Out "thresholds: edge<$edgeMin% std<$stdMin near/far<$nearFarMin"
+Write-Out "model: clear(e$clearEdge/s$clearStd/m$clearMean) block(e$blockEdge/s$blockStd/m$blockMean) (source=$modelSource)"
 
 # ---------------------------------------------------------------------------
 # Measure every frame.
@@ -145,10 +172,7 @@ foreach ($f in $files) {
     $b = Measure-Band $f.FullName
     if (-not $b) { continue }
 
-    $votes = 0
-    if ($b.EdgePct -lt $edgeMin) { $votes++ }
-    if ($b.StdDev -lt $stdMin) { $votes++ }
-    if ($b.NearFar -lt $nearFarMin) { $votes++ }
+    $blocked = Test-Blocked $b
 
     $rows += [pscustomobject]@{
         File      = $f.Name
@@ -158,8 +182,7 @@ foreach ($f in $files) {
         NearFar   = $b.NearFar
         LeftDrop  = [math]::Round($b.Mean - $b.LeftMean, 1)
         RightDrop = [math]::Round($b.Mean - $b.RightMean, 1)
-        Votes     = $votes
-        Blocked   = ($votes -ge 2)
+        Blocked   = $blocked
     }
     if (($i % 25) -eq 0) { Write-Out "  measured $i / $($files.Count)" }
 }
@@ -186,7 +209,8 @@ Write-Out ("block: n={0,4}  edge={1,6}  std={2,6}  near/far={3,5}" -f `
 
 $edgeGap = (Stat $clear 'EdgePct') - (Stat $block 'EdgePct')
 $stdGap = (Stat $clear 'StdDev') - (Stat $block 'StdDev')
-Write-Out ("separation: edge gap={0}  std gap={1}" -f $edgeGap, $stdGap)
+$meanGap = (Stat $clear 'Mean') - (Stat $block 'Mean')
+Write-Out ("separation: edge gap={0}  std gap={1}  brightness gap={2}" -f $edgeGap, $stdGap, $meanGap)
 
 # ---------------------------------------------------------------------------
 # Hazard profile: how often is the view blocked, and on which side?
@@ -216,15 +240,15 @@ $map = [pscustomobject]@{
     frameCount     = $rows.Count
     blockedCount   = $block.Count
     blockedPct     = $blockPct
-    edgeMin        = $edgeMin
-    stdMin         = $stdMin
-    nearFarMin     = $nearFarMin
     clearEdge      = (Stat $clear 'EdgePct')
     clearStd       = (Stat $clear 'StdDev')
+    clearMean      = (Stat $clear 'Mean')
     blockEdge      = (Stat $block 'EdgePct')
     blockStd       = (Stat $block 'StdDev')
+    blockMean      = (Stat $block 'Mean')
     edgeGap        = $edgeGap
     stdGap         = $stdGap
+    meanGap        = $meanGap
     leftHits       = $leftHits
     rightHits      = $rightHits
     preferTurn     = $preferTurn
@@ -244,22 +268,36 @@ catch { Write-Out "WARN: could not write map.json: $_" }
 # ---------------------------------------------------------------------------
 Write-Out ""
 Write-Out "=== MODEL UPDATE ==="
-if ($clear.Count -ge 20 -and $block.Count -ge 20 -and $edgeGap -ge 1.5) {
+# The gate must not assume a SIGN. Open floor has the LOWER edge and HIGHER
+# brightness than an obstacle, so a raw "edgeGap >= 1.5" test can never pass
+# (the gap is negative). Require a real separation in any one feature instead.
+$sepEdge = if ($null -ne $edgeGap) { [math]::Abs($edgeGap) } else { 0 }
+$sepStd = if ($null -ne $stdGap) { [math]::Abs($stdGap) } else { 0 }
+$sepMean = if ($null -ne $meanGap) { [math]::Abs($meanGap) } else { 0 }
+$separable = ($sepEdge -ge 1.5) -or ($sepStd -ge 3.0) -or ($sepMean -ge 5.0)
+
+if ($clear.Count -ge 20 -and $block.Count -ge 20 -and $separable) {
     $newModel = [pscustomobject]@{
-        clearMean = (Stat $clear 'EdgePct')
-        clearStd  = (Stat $clear 'StdDev')
-        blockMean = (Stat $block 'EdgePct')
-        blockStd  = (Stat $block 'StdDev')
-        clearN    = $clear.Count
-        blockN    = $block.Count
+        clearEdge  = (Stat $clear 'EdgePct')
+        clearStd   = (Stat $clear 'StdDev')
+        clearMean  = (Stat $clear 'Mean')
+        blockEdge  = (Stat $block 'EdgePct')
+        blockStd   = (Stat $block 'StdDev')
+        blockMean  = (Stat $block 'Mean')
+        clearN     = $clear.Count
+        blockN     = $block.Count
+        edgeScale  = $edgeScale
+        stdScale   = $stdScale
+        meanScale  = $meanScale
+        measuredAt = (Get-Date).ToString('yyyy-MM-dd')
     }
     $newModel | ConvertTo-Json | Set-Content -Path $learnPath -Encoding UTF8
-    Write-Out "adopted refined model (edge gap $edgeGap >= 1.5)"
-    Write-Out "  clear(m=$($newModel.clearMean) s=$($newModel.clearStd) n=$($newModel.clearN))"
-    Write-Out "  block(m=$($newModel.blockMean) s=$($newModel.blockStd) n=$($newModel.blockN))"
+    Write-Out "adopted refined model (separable: |edge|=$sepEdge |std|=$sepStd |mean|=$sepMean)"
+    Write-Out "  clear(e=$($newModel.clearEdge) s=$($newModel.clearStd) m=$($newModel.clearMean) n=$($newModel.clearN))"
+    Write-Out "  block(e=$($newModel.blockEdge) s=$($newModel.blockStd) m=$($newModel.blockMean) n=$($newModel.blockN))"
 }
 else {
-    Write-Out "kept existing model (need >=20 per cluster and edge gap >= 1.5; got $($clear.Count)/$($block.Count), gap $edgeGap)"
+    Write-Out "kept existing model (need >=20 per cluster and a separable gap; got $($clear.Count)/$($block.Count), |edge|=$sepEdge |std|=$sepStd |mean|=$sepMean)"
 }
 
 # ---------------------------------------------------------------------------
@@ -271,7 +309,7 @@ Write-Out "=== MOST BLOCKED VIEWS ==="
 $rows | Where-Object { $_.Blocked } |
     Sort-Object -Property EdgePct |
     Select-Object -First 8 |
-    ForEach-Object { Write-Out ("  {0}  edge={1,5} std={2,5} nf={3,5} votes={4}" -f $_.File, $_.EdgePct, $_.StdDev, $_.NearFar, $_.Votes) }
+    ForEach-Object { Write-Out ("  {0}  edge={1,5} std={2,5} mean={3,5} nf={4,5}" -f $_.File, $_.EdgePct, $_.StdDev, $_.Mean, $_.NearFar) }
 
 Write-Out ""
 Write-Out "=== DONE ==="
