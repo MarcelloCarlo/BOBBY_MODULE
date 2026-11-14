@@ -69,7 +69,17 @@ int appliedJpegQuality = 12;
 const uint8_t AUDIO_SYNC_1 = 0xA5;
 const uint8_t AUDIO_SYNC_2 = 0x5A;
 const size_t AUDIO_PACKET_SAMPLES = 64;
-const size_t AUDIO_RING_SIZE = 8192;
+// Audio ring buffer.
+//
+// This was 8192 bytes, which is 680 ms of audio at 12048 Hz — far more backlog
+// than live monitoring needs, and every byte in the ring is latency. 2048
+// bytes is 170 ms, enough to absorb a network hiccup without adding a
+// noticeable delay.
+//
+// The ring is drained by the audio server task as fast as the client accepts
+// data, so it only fills when the network is slower than the sample rate. A
+// smaller ring therefore bounds worst-case latency instead of hiding it.
+const size_t AUDIO_RING_SIZE = 2048;
 
 uint8_t audioPacket[AUDIO_PACKET_SAMPLES];
 uint8_t audioRing[AUDIO_RING_SIZE];

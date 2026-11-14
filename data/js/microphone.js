@@ -1,11 +1,20 @@
 const SAMPLE_RATE = 12048;
-// Playback chunk size. 512 samples is only 42 ms, which is shorter than a
-// typical network jitter spike, so the scheduler runs dry and the audio
-// stutters. 2048 samples is ~170 ms of headroom.
-const BUFFER_SAMPLES = 2048;
-// How far ahead of the audio clock to schedule. Must exceed the worst-case
-// gap between network reads, otherwise playback starves.
-const SCHEDULE_AHEAD_S = 0.35;
+// Playback chunk size.
+//
+// This was 2048 samples (~170 ms), which was the single largest contributor to
+// perceived latency: nothing plays until a full chunk has accumulated. 512
+// samples is ~42 ms — still large enough that per-buffer overhead is
+// negligible, but four times more responsive.
+//
+// The trade-off is jitter tolerance: a 42 ms chunk starves if the network
+// stalls longer than that. SCHEDULE_AHEAD_S below absorbs the rest.
+const BUFFER_SAMPLES = 512;
+// How far ahead of the audio clock to schedule.
+//
+// This was 0.35 s, which added a fixed 350 ms before any sound was heard.
+// 0.08 s absorbs normal jitter without stuttering and cuts the fixed delay by
+// 270 ms. Raise it if the stream crackles on a weak link.
+const SCHEDULE_AHEAD_S = 0.08;
 
 // Tuned for speech intelligibility on this hardware.
 //
