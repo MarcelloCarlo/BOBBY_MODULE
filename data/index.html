@@ -63,8 +63,7 @@
                                 <div class="border rounded-3 bg-body-tertiary p-2 h-100">
                                     <span class="d-block text-uppercase text-secondary fw-semibold"
                                         style="font-size: .7rem; letter-spacing: .03em;">Sensor age</span>
-                                    <span class="metric-value font-monospace fw-semibold"
-                                        id="ai-distance-age">--</span>
+                                    <span class="metric-value font-monospace fw-semibold" id="ai-distance-age">--</span>
                                 </div>
                             </div>
                             <div class="col">
@@ -240,10 +239,10 @@
                             <div class="accordion-body">
                                 <div class="mb-3">
                                     <label for="mic-playback-gain" class="form-label">
-                                        Playback gain: <output id="mic-playback-gain-value">3.0×</output>
+                                        Playback gain: <output id="mic-playback-gain-value">0.5×</output>
                                     </label>
                                     <input type="range" class="form-range mic-setting" id="mic-playback-gain" min="0.5"
-                                        max="8" step="0.1" value="3">
+                                        max="8" step="0.1" value="0.5">
                                 </div>
                                 <div class="mb-3">
                                     <label for="mic-compressor-threshold" class="form-label">
@@ -273,36 +272,24 @@
                                 </div>
                                 <div class="mb-3">
                                     <label for="mic-highpass" class="form-label">
-                                        Low-cut filter: <output id="mic-highpass-value">300 Hz</output>
+                                        Low-cut filter: <output id="mic-highpass-value">100 Hz</output>
                                     </label>
                                     <input type="range" class="form-range mic-setting" id="mic-highpass" min="20"
-                                        max="600" step="10" value="300">
-                                    <small class="d-block text-muted">
-                                        Measured rumble sits below 250 Hz, so 300 Hz removes it while keeping
-                                        speech. Raise it if rumble persists; lower it if voices sound thin.
-                                    </small>
+                                        max="600" step="10" value="100">
                                 </div>
                                 <div class="mb-3">
                                     <label for="mic-presence" class="form-label">
-                                        Speech presence boost: <output id="mic-presence-value">+9 dB</output>
+                                        Speech presence boost: <output id="mic-presence-value">+8 dB</output>
                                     </label>
                                     <input type="range" class="form-range mic-setting" id="mic-presence" min="0"
-                                        max="18" step="1" value="9">
-                                    <small class="d-block text-muted">
-                                        Lifts the 1-3 kHz band where consonants live. This is what makes
-                                        speech intelligible on this mic.
-                                    </small>
+                                        max="18" step="1" value="8">
                                 </div>
                                 <div class="mb-3">
                                     <label for="mic-noise-gate" class="form-label">
-                                        Noise gate: <output id="mic-noise-gate-value">-38 dB</output>
+                                        Noise gate: <output id="mic-noise-gate-value">-40 dB</output>
                                     </label>
                                     <input type="range" class="form-range mic-setting" id="mic-noise-gate" min="-70"
-                                        max="-10" step="1" value="-38">
-                                    <small class="d-block text-muted">
-                                        Mutes the stream below this level. Raise it toward -30 dB if hiss
-                                        remains; lower it toward -50 dB if quiet speech is cut off.
-                                    </small>
+                                        max="-10" step="1" value="-40">
                                 </div>
                                 <button type="button" class="btn btn-outline-secondary btn-sm"
                                     id="mic-settings-reset">Reset defaults</button>

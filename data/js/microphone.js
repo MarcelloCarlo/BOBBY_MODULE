@@ -14,13 +14,13 @@ const SCHEDULE_AHEAD_S = 0.35;
 // consonants live. The chain therefore cuts hard below 300 Hz, boosts the
 // 1-3 kHz presence band, and gates the residual floor.
 const MIC_DEFAULTS = {
-    gain: 3.0,
+    gain: 0.5,
     threshold: -24,
     ratio: 6,
     release: 0.15,
-    gate: -38,
-    highpass: 300,
-    presence: 9
+    gate: -40,
+    highpass: 100,
+    presence: 8
 };
 
 export function initMicrophone() {
