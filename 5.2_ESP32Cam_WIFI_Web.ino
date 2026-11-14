@@ -77,6 +77,22 @@ size_t audioHead = 0;
 size_t audioTail = 0;
 portMUX_TYPE audioRingMux = portMUX_INITIALIZER_UNLOCKED;
 
+// Whether an audio client is currently listening.
+//
+// The Arduino streams microphone frames continuously at 12048 Hz, which is
+// 68 bytes per packet and about 12.8 kB/s — roughly half of the 250 kbaud
+// serial link. When nobody is listening that bandwidth is pure waste, and it
+// is the reason telemetry packets occasionally get dropped (the explorer
+// counted 30 stale ultrasonic readings in a 10-minute run).
+//
+// The parser therefore discards audio payloads while this is false, which
+// frees the whole link for telemetry and motor commands. It is set by
+// audioServerTask when a client connects and cleared when it disconnects.
+//
+// volatile because it is written from the audio task and read from the loop
+// task's serial parser.
+volatile bool audioClientConnected = false;
+
 enum AudioParserState : uint8_t
 {
   AUDIO_WAIT_SYNC_1,
@@ -854,18 +870,26 @@ void receiveAudioPackets()
     case AUDIO_READ_CRC:
       if (value == audioCrc)
       {
-        portENTER_CRITICAL(&audioRingMux);
-        for (size_t i = 0; i < AUDIO_PACKET_SAMPLES; i++)
+        // Only buffer audio when a client is actually listening. The Arduino
+        // sends continuously, so without this gate the ring is filled and
+        // immediately discarded, and the serial link stays half-occupied by
+        // data nobody reads. Skipping the copy frees that bandwidth for
+        // telemetry and motor commands.
+        if (audioClientConnected)
         {
-          size_t nextHead = (audioHead + 1) % AUDIO_RING_SIZE;
-          if (nextHead == audioTail)
+          portENTER_CRITICAL(&audioRingMux);
+          for (size_t i = 0; i < AUDIO_PACKET_SAMPLES; i++)
           {
-            audioTail = (audioTail + 1) % AUDIO_RING_SIZE;
+            size_t nextHead = (audioHead + 1) % AUDIO_RING_SIZE;
+            if (nextHead == audioTail)
+            {
+              audioTail = (audioTail + 1) % AUDIO_RING_SIZE;
+            }
+            audioRing[audioHead] = audioPacket[i];
+            audioHead = nextHead;
           }
-          audioRing[audioHead] = audioPacket[i];
-          audioHead = nextHead;
+          portEXIT_CRITICAL(&audioRingMux);
         }
-        portEXIT_CRITICAL(&audioRingMux);
       }
       audioParserState = AUDIO_WAIT_SYNC_1;
       break;
@@ -999,6 +1023,21 @@ void audioServerTask(void *parameter)
                    "Cache-Control: no-store\r\n"
                    "Connection: close\r\n\r\n");
 
+      // Tell the serial parser to start buffering microphone frames. Until
+      // this point they were being discarded, which is what keeps the serial
+      // link free for telemetry when nobody is listening.
+      audioClientConnected = true;
+
+      // Bound how long a single write may block.
+      //
+      // NetworkClient::write() retries up to WIFI_CLIENT_MAX_WRITE_RETRY (10)
+      // times, each gated by a 1 s select(). A client that vanishes without a
+      // clean close therefore blocks this task for up to ~10 s per write, and
+      // this task owns the only audio socket. A 1 s timeout keeps the retry
+      // window short without affecting a healthy client, which returns as soon
+      // as the bytes are accepted.
+      client.setTimeout(1000);
+
       while (client.connected())
       {
         size_t count = readMicAudioSamples(samples, sizeof(samples));
@@ -1012,6 +1051,10 @@ void audioServerTask(void *parameter)
         if (client.write(samples, count) != count)
           break;
       }
+
+      // Clear the flag on every exit path, including the write-failure break
+      // above, so a dropped client does not leave audio buffering enabled.
+      audioClientConnected = false;
     }
     else
     {

@@ -28,6 +28,8 @@ const STATUS_POLL_INTERVAL_MS = 1000;
 const SENSOR_STALE_MS = 1000;
 const MOTION_RENEW_INTERVAL_MS = 300;
 
+import { subscribeStatus, fetchStatusOnce } from './status-poller.js';
+
 export function initAiMode() {
     const toggle = document.getElementById('ai-mode-toggle');
     const statusBadge = document.getElementById('ai-mode-status');
@@ -39,7 +41,7 @@ export function initAiMode() {
     if (!toggle) return;
 
     let aiMode = false;
-    let pollTimer = null;
+    let unsubscribeStatus = null;
     let renewTimer = null;
     let activeDrive = null;
 
@@ -93,30 +95,27 @@ export function initAiMode() {
     }
 
     async function fetchStatus() {
-        const response = await fetch(`${document.location.origin}/status`, { cache: 'no-store' });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        return response.json();
+        return fetchStatusOnce();
     }
 
-    async function pollStatus() {
-        try {
-            renderTelemetry(await fetchStatus());
-        } catch (error) {
-            console.error('AI telemetry poll failed:', error);
+    function handleStatus(status, error) {
+        if (error || !status) {
+            if (error) console.error('AI telemetry poll failed:', error);
             resetTelemetry();
+            return;
         }
+        renderTelemetry(status);
     }
 
     function startPolling() {
-        if (pollTimer !== null) return;
-        pollStatus();
-        pollTimer = window.setInterval(pollStatus, STATUS_POLL_INTERVAL_MS);
+        if (unsubscribeStatus !== null) return;
+        unsubscribeStatus = subscribeStatus(handleStatus, STATUS_POLL_INTERVAL_MS);
     }
 
     function stopPolling() {
-        if (pollTimer === null) return;
-        window.clearInterval(pollTimer);
-        pollTimer = null;
+        if (unsubscribeStatus === null) return;
+        unsubscribeStatus();
+        unsubscribeStatus = null;
     }
 
     // ---------------------------------------------------------------------
@@ -180,13 +179,10 @@ export function initAiMode() {
     toggle.addEventListener('click', () => setAiMode(!aiMode));
 
     document.addEventListener('visibilitychange', () => {
-        if (document.hidden) {
-            stopPolling();
-            // Never leave the robot driving while the page is backgrounded.
-            if (aiMode) stop();
-        } else if (aiMode) {
-            startPolling();
-        }
+        // The shared poller pauses itself while the tab is hidden, so there is
+        // nothing to do for telemetry here. What still matters is the robot:
+        // never leave it driving while the page is backgrounded.
+        if (document.hidden && aiMode) stop();
     });
 
     // ---------------------------------------------------------------------
