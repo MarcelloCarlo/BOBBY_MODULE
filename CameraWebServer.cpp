@@ -6,13 +6,18 @@
 #include <LittleFS.h>
 #include "diagnostic_log.h"
 
+// WiFi credentials live in secrets.h, which is gitignored. Copy
+// secrets.example.h to secrets.h and fill in the real values.
+#include "secrets.h"
+
+// The AP and STA credentials are shared with 5.2_ESP32Cam_WIFI_Web.ino through
+// secrets.h, so they are no longer duplicated here. These aliases keep the
+// existing call sites readable.
 const char *ssid = WIFI_AP_SSID;
 const char *password = WIFI_AP_PASSWORD;
-
-// 2. Home Wi-Fi Credentials
 const char *sta_ssid = WIFI_STA_SSID;
 const char *sta_password = WIFI_STA_PASSWORD;
-const char *hostname = "SELENE-BOBBY";
+const char *hostname = WIFI_HOSTNAME;
 
 const int unflipImage = 0;
 const int baseImageQuality = 14;

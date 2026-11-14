@@ -15,9 +15,16 @@ extern int gpLed = 4;
 extern const bool useArduinoLED = true;
 
 // Wifi
+//
+// Credentials live in secrets.h, which is gitignored. Copy secrets.example.h
+// to secrets.h and fill in the real values. Both this sketch and
+// CameraWebServer.cpp include it, so the credentials are defined once instead
+// of being duplicated (and silently drifting) across two files.
+#include "secrets.h"
+
 const char *st_ssid = WIFI_STA_SSID;
 const char *st_password = WIFI_STA_PASSWORD;
-const char *host = "SELENE-BOBBY";
+const char *host = WIFI_HOSTNAME;
 
 unsigned long previousMillis = 0;
 const long interval = 30000; // Check home Wi-Fi every 30 seconds
