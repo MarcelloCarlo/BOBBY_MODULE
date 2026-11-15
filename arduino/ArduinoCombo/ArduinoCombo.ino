@@ -2,7 +2,7 @@
 #include <Wire.h>
 #include <avr/wdt.h>
 #include <BobbyProtocol.h>
-#include <VL53L0X.h>
+#include <VL53L4CD.h>
 
 #define MOTOR_PIN 9
 #define PWM1_PIN 5
@@ -128,11 +128,15 @@ const unsigned long LCD_REFRESH_INTERVAL_MS = 250;
 unsigned long lastUltrasonicSendMillis = 0;
 const unsigned long ULTRASONIC_SEND_INTERVAL_MS = 500;
 
-// VL53L0X time-of-flight sensor (GY-530). Shares the LCD's I2C bus on A4/A5
-// at address 0x29, so no extra pins are needed. It is the PRIMARY distance
-// sensor: unlike the HC-SR04 it never returns an ambiguous "no echo", because
-// it measures reflected light rather than sound.
-VL53L0X tofSensor;
+// VL53L4CD time-of-flight sensor (VL53LDK breakout). Shares the LCD's I2C bus
+// on A4/A5 at address 0x29, so no extra pins are needed. It is the PRIMARY
+// distance sensor: unlike the HC-SR04 it never returns an ambiguous "no echo",
+// because it measures reflected light rather than sound.
+//
+// The previous module was a VL53L0X (GY-530). The VL53LDK is a VL53L4CD — same
+// I2C address and wiring, but a different chip, different model ID (0xEBAA at
+// 0x010F vs 0xEE at 0xC0) and a different library. They are not interchangeable.
+VL53L4CD tofSensor;
 bool tofReady = false;
 byte tofStatus = kTofAbsent;
 byte tofTimeoutStreak = 0;
@@ -140,7 +144,7 @@ unsigned long lastTofStatusSendMillis = 0;
 const unsigned long TOF_STATUS_INTERVAL_MS = 2000;
 unsigned long lastTofSendMillis = 0;
 const unsigned long TOF_SEND_INTERVAL_MS = 200;
-const uint16_t TOF_MAX_VALID_MM = 2000; // VL53L0X reliable range indoors
+const uint16_t TOF_MAX_VALID_MM = 1300; // VL53L4CD reliable range indoors
 
 // I2C bus health.
 //
@@ -385,8 +389,8 @@ void setup()
   // the motors stopped responding. Both sensors share this bus, so a single
   // bus hang explains both at once.
   //
-  // 25 ms is far longer than any legitimate transfer here (the VL53L0X needs
-  // ~100 ms for a *measurement*, but each I2C transaction is sub-millisecond),
+  // 25 ms is far longer than any legitimate transfer here (the VL53L4CD needs
+  // ~50 ms for a *measurement*, but each I2C transaction is sub-millisecond),
   // so this cannot false-trigger. reset_on_timeout re-initialises the TWI
   // hardware so the bus recovers instead of staying wedged.
   Wire.setWireTimeout(25000, true);
@@ -418,11 +422,11 @@ void setup()
   MOTORservo.write(angle);
   Motor(kDirStop, 0);
 
-  // VL53L0X time-of-flight sensor on the shared I2C bus (address 0x29).
+  // VL53L4CD time-of-flight sensor on the shared I2C bus (address 0x29).
   // If it is absent or XSHUT is held low the robot still runs, just without
   // the primary distance sensor.
   //
-  // The timing budget is deliberately generous (100 ms). A shorter budget
+  // The timing budget is deliberately generous (50 ms). A shorter budget
   // produced alternating timeouts because the LCD shares this I2C bus and
   // occasionally collides with a measurement.
   //
@@ -439,8 +443,8 @@ void setup()
   tofSensor.setTimeout(500);
   if (initTofWithRetry())
   {
-    tofSensor.setMeasurementTimingBudget(100000); // 100 ms per reading
-    tofSensor.startContinuous(100);
+    tofSensor.setRangeTiming(50, 0); // 50 ms budget, continuous
+    tofSensor.startContinuous();
     tofReady = true;
     tofStatus = kTofReady;
   }
@@ -826,7 +830,8 @@ void sendUltrasonicTelemetry()
   Serial.write(packet, sizeof(packet));
 }
 
-// Report VL53L0X health to the ESP32 so /status can distinguish "sensor absent"
+// Report VL53L4CD health to the ESP32 so /status can distinguish "sensor absent"
+// from "sensor present but timing out".
 // from "sensor present but timing out".
 //
 // This is resent periodically rather than only on change. The first send
@@ -836,7 +841,7 @@ void sendUltrasonicTelemetry()
 // ---------------------------------------------------------------------------
 // I2C bus diagnostics
 //
-// A failed VL53L0X init() is ambiguous: the library returns false for a missing
+// A failed VL53L4CD init() is ambiguous: the library returns false for a missing
 // device, a held-low XSHUT, wrong supply voltage, and address collisions alike.
 // Probing the bus separates "nothing is there" (wiring/power) from "something
 // is there but init still failed" (software/configuration).
@@ -912,10 +917,10 @@ void i2cBusRecover()
   Wire.setWireTimeout(25000, true);
 }
 
-// Bring up the VL53L0X, retrying a few times.
+// Bring up the VL53L4CD, retrying a few times.
 //
 // A single attempt is fragile for two reasons:
-//   1. The GY-530 needs time after power-on before it answers. The Uno boots
+//   1. The VL53L4CD needs time after power-on before it answers. The Uno boots
 //      faster than the module's own regulator settles, so the first probe can
 //      land too early.
 //   2. A slave left mid-byte by a previous reset can hold SDA low, which makes
@@ -1018,8 +1023,8 @@ void sendTofStatus()
     // continuous-mode configuration. Re-arm it.
     if (tofSensor.init())
     {
-      tofSensor.setMeasurementTimingBudget(100000);
-      tofSensor.startContinuous(100);
+      tofSensor.setRangeTiming(50, 0);
+      tofSensor.startContinuous();
       tofReady = true;
       tofStatus = kTofReady;
       tofTimeoutStreak = 0;
@@ -1050,12 +1055,12 @@ void sendTofStatus()
   lastTofStatusSendMillis = millis();
 }
 
-// Report the VL53L0X distance to the ESP32. This is the primary sensor, so it
+// Report the VL53L4CD distance to the ESP32. This is the primary sensor, so it
 // is sent more often than the ultrasonic (5 Hz vs 2 Hz).
 //
-// The VL53L0X reports a very large value (8190 mm) when nothing is in range
-// rather than raising an error, so anything beyond TOF_MAX_VALID_MM is
-// reported as 255 = "beyond range".
+// The VL53L4CD reports range_status != 0 when a reading is unreliable (see
+// UM2931 section 4.3), rather than a large sentinel value. Anything beyond
+// TOF_MAX_VALID_MM is reported as 255 = "beyond range".
 //
 // A single timeout is not treated as "beyond range": the LCD shares this I2C
 // bus and can occasionally collide with a measurement, so one retry is
@@ -1074,20 +1079,24 @@ void sendTofTelemetry()
   }
   lastTofSendMillis = now;
 
-  uint16_t mm = tofSensor.readRangeContinuousMillimeters();
+  uint16_t mm = tofSensor.read();
   bool timedOut = tofSensor.timeoutOccurred();
 
   // One retry on timeout: the bus may have been busy with the LCD.
   if (timedOut)
   {
     delay(2);
-    mm = tofSensor.readRangeContinuousMillimeters();
+    mm = tofSensor.read();
     timedOut = tofSensor.timeoutOccurred();
   }
 
+  // The VL53L4CD signals an unreliable reading via range_status, not a large
+  // sentinel. Treat any non-zero status as invalid, same as a timeout.
+  const bool badStatus = (tofSensor.ranging_data.range_status != 0);
+
   // Track persistent timeouts so /status can report a degraded sensor rather
   // than silently showing 255 forever.
-  if (timedOut)
+  if (timedOut || badStatus)
   {
     if (tofTimeoutStreak < 255)
       tofTimeoutStreak++;
@@ -1104,7 +1113,7 @@ void sendTofTelemetry()
   }
 
   byte reported;
-  if (timedOut || mm > TOF_MAX_VALID_MM)
+  if (timedOut || badStatus || mm > TOF_MAX_VALID_MM)
   {
     reported = 255; // beyond range or invalid
   }
