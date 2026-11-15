@@ -549,6 +549,67 @@ the original fault: audio returns 150 bytes in 3 s instead of ~72 KB, and both
 sensor ages are frozen at ~91 minutes. It needs a power cycle, then a reflash
 with the fix above.
 
+## Runtime I2C bus recovery (2026-11-15)
+
+**Symptom.** With the replacement VL53L0X fitted and working, the robot later
+reported `i2cScan = 0` — **neither** the LCD at 0x27 nor the ToF at 0x29
+answering. The LCD went blank and `tofStatus` dropped to `0`. Ultrasonic kept
+working, so the Uno itself was alive and the UART link was fine.
+
+**Why the 2026-11-13 fix did not cover it.** `Wire.setWireTimeout(25000, true)`
+resets the **AVR's own TWI peripheral**. It does not touch the slave. A slave
+interrupted mid-byte holds SDA low, and no amount of peripheral resetting makes
+it let go — only clocking SCL does. Worse, `i2cBusRecover()` existed but was
+called **only** from `initTofWithRetry()` at startup, so a bus that wedged while
+running stayed wedged until the board was reset.
+
+**Second bug in `i2cBusRecover()`.** It began with:
+
+```c
+if (digitalRead(SDA_PIN) == HIGH) { /* nothing to recover */ return; }
+```
+
+That check is wrong for the runtime case. A slave holds SDA low only *between*
+transactions; a probe that just failed leaves the line released. So the check
+passed, recovery was skipped, and the bus stayed wedged. The early exit is gone
+— nine clock pulses cost ~90 µs and are the documented recovery for both cases.
+
+**Fix (applied, `ArduinoCombo.ino`).**
+
+1. **Runtime recovery.** `sendTofStatus()` already probes both addresses every
+   2 s. When `scan == 0` for **3 consecutive probes** (6 s), it calls
+   `i2cBusRecover()`, with a 5 s cooldown so a permanently dead device cannot
+   spin the recovery path. A single failed probe is normal while the LCD is
+   mid-refresh, hence the streak requirement.
+2. **LCD re-initialisation on reappearance.** A repaint is not enough after a
+   power glitch: the HD44780 comes back in 8-bit mode and needs the 4-bit
+   wake-up sequence, so writing characters produces garbage. When the LCD
+   transitions absent → present, `lcdInitialize()` runs and the shadow buffers
+   are cleared.
+3. **Shadow-buffer invalidation.** `lcdRender()` only writes characters that
+   differ from its shadow copy. If the display lost power, every character
+   matches and nothing is written — the LCD stays blank forever. The shadow is
+   now cleared on recovery so a full repaint is forced.
+4. **`tofReady` tracks the bus.** Previously `tofReady` was set once in
+   `setup()` and never cleared, so a missing sensor made `sendTofTelemetry()`
+   burn the library's 500 ms timeout on every 200 ms pass. It is now derived
+   from the live probe: false when 0x29 is absent (telemetry returns
+   immediately), and re-armed via `tofSensor.init()` when 0x29 answers again.
+   This is deliberately outside the recovery block, because the bus can come
+   back on its own without the recovery path ever running.
+5. **`Wire.setWireTimeout()` re-applied** after `Wire.begin()` inside
+   `i2cBusRecover()`, so the timeout cannot be lost across a recovery.
+
+**Status: compiled, not yet flashed.** 17,054 B / 52% flash, 947 B / 46% RAM.
+The Uno has no USB connection (only COM3, the ESP32-CAM, is present), so it
+needs to be flashed over its own cable.
+
+**Note on the deeper cause.** The LCD and the ToF still share the Uno's I2C bus,
+and the LCD generates up to 128 transactions per second. That contention is what
+wedges the bus in the first place. Moving the LCD to the Pico removes it at the
+source — that work is on branch `dev-pico-integration`. The recovery above makes
+the robot survive the wedge; it does not prevent it.
+
 ## Frame numbering across sessions (2026-11-13)
 
 `bobby-cam-explore.ps1` restarted `$frameIndex` at 0 every session, so a

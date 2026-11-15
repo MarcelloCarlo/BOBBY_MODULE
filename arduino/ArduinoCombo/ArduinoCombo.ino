@@ -142,6 +142,26 @@ unsigned long lastTofSendMillis = 0;
 const unsigned long TOF_SEND_INTERVAL_MS = 200;
 const uint16_t TOF_MAX_VALID_MM = 2000; // VL53L0X reliable range indoors
 
+// I2C bus health.
+//
+// i2cBusRecover() used to be called only from initTofWithRetry() at startup, so
+// a bus that wedged while running stayed wedged until the board was reset. That
+// is exactly what /status showed: i2cScan 0 (neither the LCD at 0x27 nor the
+// ToF at 0x29 answering), a blank LCD and tofStatus 0.
+//
+// A wedged bus is recoverable in software. A slave interrupted mid-byte holds
+// SDA low, and clocking SCL nine times makes it release. The TWI reset that
+// setWireTimeout() performs does not help here: it resets the AVR's own
+// peripheral, not the slave holding the line.
+byte i2cFailStreak = 0;
+const byte I2C_FAIL_STREAK_LIMIT = 3; // 3 probes at 2 s = 6 s of nothing
+unsigned long lastI2cRecoveryMillis = 0;
+const unsigned long I2C_RECOVERY_COOLDOWN_MS = 5000;
+
+// Whether the LCD answered the last probe, so a reappearance can be detected
+// and the display re-initialised rather than merely repainted.
+bool lcdWasPresent = true;
+
 // Browser Protocol Parsing Variables
 char buffer[52];
 unsigned char prevc = 0;
@@ -845,16 +865,20 @@ bool i2cDevicePresent(byte address)
 // with digitalWrite/pinMode and handed back to Wire afterwards.
 void i2cBusRecover()
 {
+  // Take manual control of both lines. INPUT_PULLUP on SDA lets us read it
+  // while SCL is driven, which is what the recovery sequence needs.
   pinMode(SDA_PIN, INPUT_PULLUP);
   pinMode(SCL_PIN, OUTPUT);
+  digitalWrite(SCL_PIN, HIGH);
+  delayMicroseconds(5);
 
-  // If SDA is already high the bus is idle and there is nothing to recover.
-  if (digitalRead(SDA_PIN) == HIGH)
-  {
-    pinMode(SCL_PIN, INPUT_PULLUP);
-    return;
-  }
-
+  // Clock SCL until the slave releases SDA.
+  //
+  // The early-exit on "SDA already high" was wrong for the runtime case. A
+  // slave can hold SDA low only *between* transactions, and a probe that just
+  // failed leaves the line released — so the check passed, recovery was
+  // skipped, and the bus stayed wedged. Always clocking nine times is cheap
+  // (about 90 us) and is the documented recovery for both cases.
   for (byte i = 0; i < 9; i++)
   {
     digitalWrite(SCL_PIN, LOW);
@@ -881,6 +905,11 @@ void i2cBusRecover()
   // left the pins under manual control, and re-running begin() re-arms the
   // peripheral so the next Wire transaction starts from a known state.
   Wire.begin();
+
+  // Re-apply the timeout: Wire.begin() does not clear it, but the TWI reset
+  // path inside the library can, and losing it would let a future hang block
+  // the main loop until the watchdog fires.
+  Wire.setWireTimeout(25000, true);
 }
 
 // Bring up the VL53L0X, retrying a few times.
@@ -922,6 +951,99 @@ void sendTofStatus()
     scan |= kI2cLcdPresent;
   if (i2cDevicePresent(TOF_ADDRESS))
     scan |= kI2cTofPresent;
+
+  // Runtime bus recovery.
+  //
+  // Nothing answered: the bus is wedged, not the sensors. A slave interrupted
+  // mid-byte holds SDA low and every transfer fails until SCL is clocked free.
+  // Without this the robot stayed blind until someone power-cycled it — the
+  // LCD went blank and the ToF stopped, both from one stuck line.
+  //
+  // The streak requirement matters: a single failed probe is normal while the
+  // LCD is mid-refresh, and recovering on that would add bus traffic for no
+  // reason. Three consecutive failures (6 s) is unambiguous.
+  if (scan == 0)
+  {
+    if (i2cFailStreak < 255)
+      i2cFailStreak++;
+
+    const unsigned long now = millis();
+    if (i2cFailStreak >= I2C_FAIL_STREAK_LIMIT &&
+        (lastI2cRecoveryMillis == 0 || now - lastI2cRecoveryMillis >= I2C_RECOVERY_COOLDOWN_MS))
+    {
+      lastI2cRecoveryMillis = now;
+      i2cBusRecover();
+
+      // The LCD's shadow buffer still holds what it *thinks* is on screen. If
+      // the display lost power or was reset by the glitch, every character
+      // matches and lcdRender() writes nothing, leaving it blank forever.
+      // Clearing the shadow forces a full repaint on the next refresh.
+      memset(lcdLastLine1, 0, sizeof(lcdLastLine1));
+      memset(lcdLastLine2, 0, sizeof(lcdLastLine2));
+
+      // Re-probe so this packet reports the bus as it is after recovery rather
+      // than the stale failure that triggered it.
+      scan = 0;
+      if (i2cDevicePresent(LCD_ADDRESS))
+        scan |= kI2cLcdPresent;
+      if (i2cDevicePresent(TOF_ADDRESS))
+        scan |= kI2cTofPresent;
+    }
+  }
+  else
+  {
+    i2cFailStreak = 0;
+  }
+
+  // Keep tofReady in step with what the bus actually reports.
+  //
+  // This is deliberately outside the recovery block. The bus can come back on
+  // its own — a slave that was holding SDA low may release it when its own
+  // watchdog fires — and if re-arming only happened inside the recovery path
+  // the sensor would stay dead until the next wedge.
+  //
+  // While tofReady is false, sendTofTelemetry() returns immediately, so a
+  // missing sensor costs nothing in the main loop instead of burning the
+  // library's 500 ms timeout on every pass.
+  const bool tofPresent = (scan & kI2cTofPresent) != 0;
+  if (!tofPresent)
+  {
+    tofReady = false;
+    tofStatus = kTofAbsent;
+  }
+  else if (!tofReady)
+  {
+    // The chip answers but the library has no handle on it: either it was
+    // never initialised, or a glitch reset it and lost the timing budget and
+    // continuous-mode configuration. Re-arm it.
+    if (tofSensor.init())
+    {
+      tofSensor.setMeasurementTimingBudget(100000);
+      tofSensor.startContinuous(100);
+      tofReady = true;
+      tofStatus = kTofReady;
+      tofTimeoutStreak = 0;
+      packet[2] = tofStatus;
+      Serial.write(packet, sizeof(packet));
+    }
+  }
+
+  // Re-initialise the LCD when it reappears.
+  //
+  // A repaint is not enough after a power glitch: the HD44780 comes back in
+  // 8-bit mode and needs the 4-bit wake-up sequence, so writing characters to
+  // it would produce garbage. lcdInitialize() also clears the display, so the
+  // shadow buffers are reset to match.
+  const bool lcdPresent = (scan & kI2cLcdPresent) != 0;
+  if (lcdPresent && !lcdWasPresent)
+  {
+    lcdInitialize();
+    memset(lcdLastLine1, 0, sizeof(lcdLastLine1));
+    memset(lcdLastLine2, 0, sizeof(lcdLastLine2));
+    lastLcdRefreshMillis = 0; // repaint on the next serviceLcdRefresh()
+  }
+  lcdWasPresent = lcdPresent;
+
   byte scanPacket[4] = {0xAB, kCmdI2cScan, scan, 0xFF};
   Serial.write(scanPacket, sizeof(scanPacket));
 
