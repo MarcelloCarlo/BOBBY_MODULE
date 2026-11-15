@@ -33,6 +33,17 @@ extern uint8_t getUltrasonicDistanceCm();
 extern uint32_t getUltrasonicAgeMillis();
 extern uint8_t getTofDistanceCm();
 extern uint32_t getTofAgeMillis();
+
+// Motor model tracking, so the LCD can name the active mode. The Uno used to
+// render this itself; now that the Pico owns the display the ESP32 must know.
+extern uint8_t getCurrentMotorModel();
+extern void setCurrentMotorModel(uint8_t model);
+
+// Pico link (pico_link.cpp). Optional third board on UART2 carrying the LCD.
+extern uint8_t getPicoLcdAck();
+extern uint32_t getPicoAgeMillis();
+extern uint32_t getPicoPacketsOk();
+extern uint32_t getPicoPacketsBad();
 extern uint8_t getTofStatus();
 extern uint8_t getI2cScan();
 
@@ -240,14 +251,17 @@ static int handleModelCmd(CmdContext &ctx) {
   ctx.txdata[2] = 0;
   if (ctx.val == 2) {
     setManualMotionLease(false);
+    setCurrentMotorModel(1);
     ctx.txdata[1] = kCmdModel2;
     sendRobotPacket(ctx.txdata, 4);
   } else if (ctx.val == 3) {
     setManualMotionLease(false);
+    setCurrentMotorModel(2);
     ctx.txdata[1] = kCmdModel3;
     sendRobotPacket(ctx.txdata, 4);
   } else if (ctx.val == 4) {
     setManualMotionLease(false);
+    setCurrentMotorModel(3);
     ctx.txdata[1] = kCmdModel4;
     sendRobotPacket(ctx.txdata, 4);
   }
@@ -279,6 +293,13 @@ static int handleCarCmd(CmdContext &ctx) {
     setManualMotionLease(false);
   } else if ((val >= 1 && val <= 10) || val == 15) {
     setManualMotionLease(true);
+  }
+  // car=11..14 select the four autonomous models, so the LCD can name them.
+  // car=1..10 and 15 are manual directions, which means "Manual".
+  if (val >= 11 && val <= 14) {
+    setCurrentMotorModel((uint8_t)(val - 10));
+  } else if (val >= 1 && val <= 10) {
+    setCurrentMotorModel(0);
   }
   ctx.txdata[1] = kCmdModel1;
   if (val >= 1 && val <= (int)(sizeof(kCarValues) / sizeof(kCarValues[0]))) {
@@ -369,9 +390,15 @@ esp_err_t cmd_handler(httpd_req_t *req) {
 
 esp_err_t status_handler(httpd_req_t *req) {
   // Sized for the worst case: every numeric field at its maximum width plus
-  // both distance sensors. The APPEND_JSON macro clamps regardless, but
-  // truncation would produce invalid JSON, so keep real headroom.
-  char json_response[384];
+  // both distance sensors and the Pico link counters. The APPEND_JSON macro
+  // clamps regardless, but truncation would produce invalid JSON, so keep real
+  // headroom. Worst case measured at 412 bytes including braces and the NUL,
+  // so 512 leaves 100 bytes spare.
+  //
+  // This is a stack allocation on the httpd task, whose stack is 4096 bytes
+  // (HTTPD_DEFAULT_CONFIG). 512 leaves 3584 for snprintf internals and the
+  // WiFi/camera calls.
+  char json_response[512];
 
   sensor_t *s = esp_camera_sensor_get();
   bool wifiConnected = WiFi.status() == WL_CONNECTED;
@@ -415,6 +442,14 @@ esp_err_t status_handler(httpd_req_t *req) {
               (unsigned long)getTofAgeMillis(),
               (unsigned)getTofStatus(),
               (unsigned)getI2cScan());
+  // Pico link health. picoAgeMs = 0xFFFFFFFF means the Pico has never been
+  // heard from, which is how the UI distinguishes "no Pico fitted" from
+  // "Pico fitted but silent".
+  APPEND_JSON(",\"picoLcdAck\":%u,\"picoAgeMs\":%lu,\"picoOk\":%lu,\"picoBad\":%lu",
+              (unsigned)getPicoLcdAck(),
+              (unsigned long)getPicoAgeMillis(),
+              (unsigned long)getPicoPacketsOk(),
+              (unsigned long)getPicoPacketsBad());
 
   #undef APPEND_JSON
 

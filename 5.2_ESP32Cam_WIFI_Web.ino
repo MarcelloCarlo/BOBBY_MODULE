@@ -213,8 +213,30 @@ volatile uint8_t lcdDisplayMode = LCD_MODE_TEXT;
 SemaphoreHandle_t robotSerialMutex = NULL;
 uint8_t lastLcdStatusMode = 0;
 char lastLcdWifiStatus[40] = "";
+char lastLcdRobotStatus[40] = "";
+
+// Current motor model, tracked so the LCD can name it.
+//
+// The ESP32 does not otherwise need this — it forwards model commands to the
+// Uno and lets it act. But the LCD used to be rendered by the Uno from its own
+// model_var, and now that the Pico owns the display the ESP32 has to know.
+// 0 = manual, 1..4 = the four autonomous models.
+volatile uint8_t currentMotorModel = 0;
+
+uint8_t getCurrentMotorModel()
+{
+  return currentMotorModel;
+}
+
+void setCurrentMotorModel(uint8_t model)
+{
+  currentMotorModel = model;
+}
+
 uint32_t lastLcdLogSequence = 0;
 uint32_t lastLcdLogPushMillis = 0;
+// Previous Pico liveness, so a false->true transition can force a repaint.
+bool lcdPicoWasAlive = false;
 // When true, free text from the web UI owns the display until something
 // explicitly takes it back (the "logs" mode, or a mode change). Without this
 // the AI's status text vanished after a timeout and was replaced by unrelated
@@ -266,6 +288,17 @@ uint8_t getUltrasonicDistanceCm();
 uint32_t getUltrasonicAgeMillis();
 uint8_t getTofDistanceCm();
 uint32_t getTofAgeMillis();
+
+// Pico link (pico_link.cpp). Third board on UART2, currently carrying the LCD.
+void setupPicoLink();
+void servicePicoLink();
+void picoPing();
+void picoSetLcd(const char *text32);
+bool picoIsAlive();
+uint8_t getPicoLcdAck();
+uint32_t getPicoAgeMillis();
+uint32_t getPicoPacketsOk();
+uint32_t getPicoPacketsBad();
 
 void setup()
 {
@@ -332,6 +365,10 @@ void setup()
     bobbyLog("Audio server task creation failed");
   }
 
+  // Third board: the Pico on UART2, currently carrying the LCD. Optional — if
+  // it is absent the link reports no packets and the Uno keeps the LCD.
+  setupPicoLink();
+
   // ESP32's Hello notifier LED
   for (int i = 0; i < 5; i++)
   {
@@ -357,6 +394,7 @@ void loop()
   serviceWifiRoaming(currentMillis);
   serviceAdaptiveJpegQuality(currentMillis);
   receiveAudioPackets();
+  servicePicoLink();
   updateLcdStatus();
 }
 
@@ -695,6 +733,59 @@ void sendLcdPacketUnlocked(uint8_t model, uint8_t value)
 
 void sendLcdTextUnlocked(const char *text)
 {
+  // Prefer the Pico when it is alive: it owns the LCD now, and moving the
+  // display off the Uno frees the shared I2C bus for the iToF.
+  //
+  // The fallback matters. If no Pico is fitted, or it has stopped responding,
+  // the Uno still drives the LCD, so the robot keeps working exactly as it did
+  // before the third board existed.
+  //
+  // picoIsAlive() is called once and the result is remembered, because it has
+  // a side effect: when the Pico looks stale it sends a ping.
+  const bool picoAlive = picoIsAlive();
+
+  if (picoAlive)
+  {
+    // Build the fixed 32-character frame the Pico expects.
+    //
+    // The Pico splits at a FIXED offset of 16 and does not look for a newline,
+    // so this must produce exactly 32 printable characters with no control
+    // bytes. A '\n' in the source text means "start line 2 here", which is
+    // translated into padding rather than being passed through.
+    //
+    // The previous version padded to 16 on '\n' but did not stop padding once
+    // past 16, so a message with a newline after column 16 shifted the whole
+    // second line right — which is what produced garbled text on every mode
+    // change, because the WiFi status string contains a newline.
+    char frame[33];
+    size_t out = 0;
+    for (size_t i = 0; text[i] != '\0' && out < 32; i++)
+    {
+      char character = text[i];
+      if (character == '\n')
+      {
+        // Pad to the start of line 2, but only if we are still on line 1.
+        // A newline after column 16 is meaningless for a 2x16 display and is
+        // dropped rather than shifting the text.
+        while (out < 16)
+        {
+          frame[out++] = ' ';
+        }
+      }
+      else if (character >= 32 && character <= 126)
+      {
+        frame[out++] = character;
+      }
+    }
+    while (out < 32)
+    {
+      frame[out++] = ' ';
+    }
+    frame[32] = '\0';
+    picoSetLcd(frame);
+    return;
+  }
+
   sendLcdPacketUnlocked(APP_LCD_TEXT_BEGIN, 0);
   for (size_t i = 0; text[i] != '\0' && i < 36; i++)
   {
@@ -756,11 +847,35 @@ void updateLcdStatus()
 {
   if (robotSerialMutex == NULL)
     return;
+
+  // Detect the Pico coming online and force a repaint.
+  //
+  // The Pico boots slower than the ESP32, so the first log lines are written
+  // while it is still starting and go to the Uno fallback — which no longer
+  // has a display attached. Without this the LCD stayed blank until some
+  // unrelated event happened to change the text.
+  //
+  // getPicoAgeMillis() is read directly instead of calling picoIsAlive(),
+  // because that function pings when the Pico looks stale and this runs on
+  // every loop() pass. The Pico's own 2 s heartbeat keeps the age fresh, so
+  // no probe is needed to answer the question here.
+  const bool picoAliveNow = getPicoAgeMillis() < 3000;
+  if (picoAliveNow && !lcdPicoWasAlive)
+  {
+    // Handoff: invalidate every cached string so the next pass re-sends it.
+    lastLcdWifiStatus[0] = '\0';
+    lastLcdRobotStatus[0] = '\0';
+    lastLcdLogSequence = 0;
+    lastLcdLogPushMillis = 0;
+  }
+  lcdPicoWasAlive = picoAliveNow;
+
   uint8_t mode = lcdDisplayMode;
   if (mode != lastLcdStatusMode)
   {
     lastLcdStatusMode = mode;
     lastLcdWifiStatus[0] = '\0';
+    lastLcdRobotStatus[0] = '\0';
     lastLcdLogSequence = 0;
   }
   if (mode == LCD_MODE_TEXT)
@@ -780,8 +895,8 @@ void updateLcdStatus()
     BobbyLogEntry entry;
     if (!bobbyGetLogEntry(latest, &entry))
       return;
-    // Exactly 32 printable chars, space padded: the Arduino splits the text
-    // at char 16 and fully repaints both LCD lines, so padding erases stale
+    // Exactly 32 printable chars, space padded: the Pico splits the text at
+    // char 16 and fully repaints both LCD lines, so padding erases stale
     // characters left by longer previous messages.
     char lcdText[33];
     size_t length = 0;
@@ -793,10 +908,58 @@ void updateLcdStatus()
     for (; length < 32; length++)
       lcdText[length] = ' ';
     lcdText[32] = '\0';
-    if (sendLcdText(lcdText))
+    // Advance the sequence unconditionally.
+    //
+    // An earlier version only advanced it when the frame reached the Pico, so
+    // that a line written before the Pico finished booting would be retried.
+    // That froze the display whenever no Pico was fitted: the Uno fallback
+    // showed the text but the sequence never moved, so the same line was
+    // re-sent forever and no later line ever appeared.
+    //
+    // The boot race is handled properly by the handoff repaint at the top of
+    // this function, which resets the sequence when the Pico comes online.
+    sendLcdText(lcdText);
+    lastLcdLogSequence = latest;
+
+    // Throttle unconditionally, whether or not the frame was delivered.
+    //
+    // This timestamp used to be updated only on success, which meant that
+    // while no Pico was answering the rate limit never engaged: every loop()
+    // pass re-sent the whole line to the Uno and fired another ping at the
+    // Pico. At loop() speed that saturates the 250000 baud Uno link.
+    lastLcdLogPushMillis = millis();
+    return;
+  }
+  if (mode == LCD_MODE_ROBOT)
+  {
+    // The Uno used to render this itself from its own model_var. The Pico has
+    // no idea what model_var is, so the ESP32 must send the text.
+    //
+    // Without this branch, selecting "Motor mode" in the UI sent nothing at
+    // all: the display kept whatever the previous mode had left, which looked
+    // like garbled text.
+    //
+    // The ESP32 does not otherwise track the motor model — it just forwards
+    // the command to the Uno — so getCurrentMotorModel() is maintained by
+    // handleModelCmd() and the car-value table.
+    const uint8_t model = getCurrentMotorModel();
+    const char *modeName = "Manual";
+    if (model == 1)
+      modeName = "Obstacle Avoidance";
+    else if (model == 2)
+      modeName = "Follow";
+    else if (model == 3)
+      modeName = "Line Track";
+    else if (model == 4)
+      modeName = "Servo";
+
+    char robotStatus[40];
+    snprintf(robotStatus, sizeof(robotStatus), "Drive Mode: %s", modeName);
+    if (strcmp(robotStatus, lastLcdRobotStatus) != 0)
     {
-      lastLcdLogSequence = latest;
-      lastLcdLogPushMillis = millis();
+      strncpy(lastLcdRobotStatus, robotStatus, sizeof(lastLcdRobotStatus) - 1);
+      lastLcdRobotStatus[sizeof(lastLcdRobotStatus) - 1] = '\0';
+      sendLcdText(robotStatus);
     }
     return;
   }

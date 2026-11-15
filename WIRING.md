@@ -4,7 +4,7 @@ Complete pin map for all three boards. Every value here is taken from the
 firmware source, not from a datasheet, so it matches what the code actually
 drives.
 
-**Last verified:** 2026-11-14 against the checked-out source.
+**Last verified:** 2026-11-15 against the checked-out source.
 
 ---
 
@@ -13,8 +13,15 @@ drives.
 | Board | Role | Firmware |
 |---|---|---|
 | **ESP32-CAM** (AI-Thinker clone, ME Electronics) | Camera, WiFi, HTTP server, sensor fusion | `5.2_ESP32Cam_WIFI_Web.ino` |
-| **Arduino Uno** | Motors, servo, ultrasonic, LCD, iToF, flash LED | `arduino/ArduinoCombo/ArduinoCombo.ino` |
-| **Raspberry Pi Pico H** | Microphone, (future: LCD, iToF ×2) | `pico/bobby_pico/bobby_pico.ino` |
+| **Arduino Uno** | Motors, servo, ultrasonic, iToF, flash LED | `arduino/ArduinoCombo/ArduinoCombo.ino` |
+| **Raspberry Pi Pico H** | LCD, microphone, (future: iToF ×2) | `pico/bobby_pico/bobby_pico.ino` |
+
+> **The LCD moved from the Uno to the Pico.** The Uno's LCD driver generated up
+> to 128 I2C transactions per second on the bus the iToF shares, which is why
+> the iToF timing budget had to be raised to 100 ms. The Pico buffers the whole
+> 32-character frame and only rewrites changed characters, so a static display
+> costs zero I2C traffic. The Uno's LCD code is still present and still works —
+> the ESP32 falls back to it automatically when no Pico answers.
 
 ---
 
@@ -76,14 +83,17 @@ robot cannot truly strafe despite the mecanum wheels.
 | D12 | Trig | HC-SR04 trigger |
 | D13 | Echo | HC-SR04 echo |
 | A3 | ADC | Electret microphone (via Timer2-triggered ADC) |
-| A4 | SDA | I2C — LCD **and** iToF share this bus |
-| A5 | SCL | I2C — LCD **and** iToF share this bus |
+| A4 | SDA | I2C — iToF (LCD moved to the Pico) |
+| A5 | SCL | I2C — iToF (LCD moved to the Pico) |
 
-I2C addresses: **LCD 0x27**, **iToF 0x29**.
+I2C address: **iToF 0x29**. The LCD's 0x27 is now on the Pico's bus.
 
-> The LCD generates up to 128 I2C transactions per second (32 chars × 4 writes
-> per refresh, every 250 ms). This is why the iToF timing budget is 100 ms and
-> why `Wire.setWireTimeout(25000, true)` exists.
+> The Uno's LCD driver is still compiled in and still works — the ESP32 falls
+> back to it when no Pico answers. When it is active it generates up to 128 I2C
+> transactions per second (32 chars × 4 writes per refresh, every 250 ms),
+> which is why the iToF timing budget is 100 ms and why
+> `Wire.setWireTimeout(25000, true)` exists. With the LCD on the Pico that
+> traffic disappears from this bus.
 
 ### Line tracking (present in code, not currently used)
 
@@ -161,9 +171,36 @@ I2C addresses: **LCD 0x27**, **iToF 0x29**.
 | GP0 | 1 | UART1 TX | ESP32 GPIO13 |
 | GP1 | 2 | UART1 RX | ESP32 GPIO14 |
 | GND | 3 | Ground | ESP32 GND |
+| GP4 | 6 | I2C0 SDA | LCD backpack SDA |
+| GP5 | 7 | I2C0 SCL | LCD backpack SCL |
 | GP26 / ADC0 | 31 | Microphone | Mic module OUT |
 | 3V3 | 36 | 3.3 V out | Mic module VCC |
-| GND | 38 | Ground | Mic module GND |
+| GND | 38 | Ground | Mic module GND, LCD GND |
+
+### LCD wiring
+
+```
+LCD backpack VCC → Pico 3V3 (pin 36)
+LCD backpack GND → Pico GND (pin 38)
+LCD backpack SDA → Pico GP4 (pin 6)
+LCD backpack SCL → Pico GP5 (pin 7)
+```
+
+I2C address **0x27**, 100 kHz. The backpack bit mapping is P0=RS, P1=RW,
+P2=E, P3=backlight, P4–P7=data.
+
+> **Do not power the LCD backpack from 5 V while it is on the Pico's I2C bus.**
+> The PCF8574 backpack has pull-up resistors from SDA/SCL to its own VCC. At
+> 5 V those pull-ups put 5 V on GP4/GP5, and the RP2040's GPIOs are **not 5 V
+> tolerant** — the absolute maximum is 3.3 V + 0.3 V. Either keep the backpack
+> on 3V3, or level-shift SDA/SCL, or desolder the backpack's pull-ups and
+> enable the Pico's internal ones with `pinMode(4, INPUT_PULLUP)` and
+> `pinMode(5, INPUT_PULLUP)`.
+
+> **Contrast at 3.3 V.** The HD44780 contrast divider expects ~5 V on VCC. At
+> 3.3 V the display can look washed out or dark depending on where the trimpot
+> sits. Turn the trimpot while watching the display; if it cannot reach a
+> readable setting, the backpack needs 5 V plus level shifting (above).
 
 ### Microphone wiring
 
@@ -203,9 +240,9 @@ its own supply: USB, or VSYS from a separate 5 V source.
 | Rail | Feeds | Notes |
 |---|---|---|
 | 5 V (motor battery) | Uno VIN, motor driver VM | Separate from logic where possible |
-| 5 V (logic) | ESP32-CAM 5 V, LCD backlight | |
+| 5 V (logic) | ESP32-CAM 5 V | |
 | 3.3 V (ESP32 onboard) | ESP32 only | Marginal — do not add load |
-| 3.3 V (Pico onboard) | Pico + mic module | From Pico's own supply |
+| 3.3 V (Pico onboard) | Pico + mic module + LCD backpack | From Pico's own supply |
 
 **Known issue:** `resetReason 9` (brownout) appears in the boot log. The ESP32
 regulator cannot sustain camera + WiFi TX + flash LED simultaneously. A bulk
@@ -222,10 +259,10 @@ UNO                          ESP32-CAM                 PICO
 D0  UART RX ← ESP32 GPIO1    GPIO0  XCLK               GP0  UART TX → ESP32 GPIO13
 D1  UART TX → ESP32 GPIO3    GPIO1  UART0 TX → Uno D0  GP1  UART RX ← ESP32 GPIO14
 D2  74HC595 SHCP             GPIO3  UART0 RX ← Uno D1  GND  common
-D3  free                     GPIO4  Flash LED          GP26 Mic ADC
-D4  74HC595 STCP             GPIO5  camera Y2          3V3  Mic VCC
-D5  Motor PWM1               GPIO13 UART2 RX ← Pico
-D6  Motor PWM2               GPIO14 UART2 TX → Pico
+D3  free                     GPIO4  Flash LED          GP4  I2C SDA → LCD
+D4  74HC595 STCP             GPIO5  camera Y2          GP5  I2C SCL → LCD
+D5  Motor PWM1               GPIO13 UART2 RX ← Pico    GP26 Mic ADC
+D6  Motor PWM2               GPIO14 UART2 TX → Pico    3V3  Mic VCC, LCD VCC
 D7  Motor EN                 GPIO16 PSRAM - DO NOT USE
 D8  74HC595 DATA             GPIO17 PSRAM - DO NOT USE
 D9  Servo                    GPIO18 camera Y3
@@ -237,8 +274,8 @@ A0  Line right               GPIO25 camera VSYNC
 A1  Line centre              GPIO26 camera SIOD
 A2  Line left                GPIO27 camera SIOC
 A3  Microphone               GPIO32 camera PWDN
-A4  I2C SDA (LCD+iToF)       GPIO33 free (spare)
-A5  I2C SCL (LCD+iToF)       GPIO34 camera Y8
+A4  I2C SDA (iToF)           GPIO33 free (spare)
+A5  I2C SCL (iToF)           GPIO34 camera Y8
                              GPIO35 camera Y9
                              GPIO36 camera Y6
                              GPIO39 camera Y7
@@ -254,7 +291,7 @@ A5  I2C SCL (LCD+iToF)       GPIO34 camera Y8
 | ESP32 ↔ Pico UART | **Working** — 669 packets, 0 CRC errors |
 | Camera | Working (VGA, quality 12) |
 | HC-SR04 | Working |
-| LCD | Working |
+| LCD | **Working on the Pico** — Uno fallback retained |
 | iToF | **Dead** — module failed 2026-11-13, replacement on order |
 | Microphone (Uno) | **Faulty** — reads flat 248–250 |
 | Microphone (Pico) | **Working** — level 55–88, varies with sound |
