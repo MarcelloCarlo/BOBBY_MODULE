@@ -41,22 +41,33 @@ const gainceiling_t ceilingGain = GAINCEILING_128X;
 
 String wifi_name;
 
-#define PWDN_GPIO_NUM 32
+// Camera pinout for the GOOUUU ESP32-S3-CAM V1.5 (ESP32-S3-WROOM-1 N16R8).
+//
+// This is the CAMERA_MODEL_ESP32S3_EYE layout from the Arduino core's
+// camera_pins.h. The board's own documentation states the camera pinout is
+// identical to that model, so the values are taken from the core rather than
+// guessed.
+//
+// The previous board was an AI-Thinker ESP32-CAM, whose pins were completely
+// different (XCLK 0, SIOD 26, SIOC 27, Y2 5 ...). Those numbers are meaningless
+// on the S3 and several of them are the octal PSRAM bus here, so leaving them
+// would have crashed the board on the first camera access.
+#define PWDN_GPIO_NUM -1
 #define RESET_GPIO_NUM -1
-#define XCLK_GPIO_NUM 0
-#define SIOD_GPIO_NUM 26
-#define SIOC_GPIO_NUM 27
-#define Y9_GPIO_NUM 35
-#define Y8_GPIO_NUM 34
-#define Y7_GPIO_NUM 39
-#define Y6_GPIO_NUM 36
-#define Y5_GPIO_NUM 21
-#define Y4_GPIO_NUM 19
-#define Y3_GPIO_NUM 18
-#define Y2_GPIO_NUM 5
-#define VSYNC_GPIO_NUM 25
-#define HREF_GPIO_NUM 23
-#define PCLK_GPIO_NUM 22
+#define XCLK_GPIO_NUM 15
+#define SIOD_GPIO_NUM 4
+#define SIOC_GPIO_NUM 5
+#define Y9_GPIO_NUM 16
+#define Y8_GPIO_NUM 17
+#define Y7_GPIO_NUM 18
+#define Y6_GPIO_NUM 12
+#define Y5_GPIO_NUM 10
+#define Y4_GPIO_NUM 8
+#define Y3_GPIO_NUM 9
+#define Y2_GPIO_NUM 11
+#define VSYNC_GPIO_NUM 6
+#define HREF_GPIO_NUM 7
+#define PCLK_GPIO_NUM 13
 
 void startCameraServer();
 bool CameraWebServer_init()
@@ -88,7 +99,14 @@ bool CameraWebServer_init()
   config.pin_pwdn = PWDN_GPIO_NUM;
   config.pin_reset = RESET_GPIO_NUM;
 
-  config.xclk_freq_hz = 16000000;
+  // 20 MHz, not 16 MHz.
+  //
+  // The OV3660 on this board does not produce frames at 16 MHz: every capture
+  // returns NULL and the driver logs "gdma_disconnect: no peripheral is
+  // connected to the channel". Measured with a config sweep — all four 16 MHz
+  // combinations failed (0/5 frames) and both 20 MHz combinations worked (5/5).
+  // The old ESP32-CAM used 16 MHz, which is why this was carried over.
+  config.xclk_freq_hz = 20000000;
   config.frame_size = frameSize;
   config.pixel_format = PIXFORMAT_JPEG; // for streaming
   // config.pixel_format = PIXFORMAT_RGB565; // for face detection/recognition

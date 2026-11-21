@@ -4,7 +4,7 @@ Complete pin map for all three boards. Every value here is taken from the
 firmware source, not from a datasheet, so it matches what the code actually
 drives.
 
-**Last verified:** 2026-11-14 against the checked-out source.
+**Last verified:** 2026-11-20 against the checked-out source.
 
 ---
 
@@ -12,42 +12,57 @@ drives.
 
 | Board | Role | Firmware |
 |---|---|---|
-| **ESP32-CAM** (AI-Thinker clone, ME Electronics) | Camera, WiFi, HTTP server, sensor fusion | `5.2_ESP32Cam_WIFI_Web.ino` |
-| **Arduino Uno** | Motors, servo, ultrasonic, LCD, iToF, flash LED | `arduino/ArduinoCombo/ArduinoCombo.ino` |
-| **Raspberry Pi Pico H** | Microphone, (future: LCD, iToF ×2) | `pico/bobby_pico/bobby_pico.ino` |
+| **ESP32-S3-CAM** (GOOUUU V1.5, ESP32-S3-WROOM-1 N16R8) | Camera, WiFi, HTTP server, sensor fusion | `5.2_ESP32Cam_WIFI_Web.ino` |
+| **Arduino Uno** | Motors, servo, ultrasonic, iToF, flash LED | `arduino/ArduinoCombo/ArduinoCombo.ino` |
+| **Raspberry Pi Pico H** | LCD, microphone, (future: iToF ×2) | `pico/bobby_pico/bobby_pico.ino` |
+
+> **The ESP32-CAM was replaced by an ESP32-S3-CAM on 2026-11-20** after the
+> original board was destroyed by a miswire (ESP GND to UNO VCC). The S3 is not
+> a drop-in replacement: the camera pinout, the UNO UART pins and the onboard
+> LED all changed. See the ESP32-S3-CAM section below.
 
 ---
 
 ## Inter-board links
 
-### ESP32 ↔ Uno — UART0, 250000 baud
+### ESP32-S3 ↔ Uno — UART0, 250000 baud
 
-| ESP32 | Direction | Uno | Notes |
-|---|---|---|---|
-| GPIO1 (TX0) | → | D0 (RX) | 5 V ↔ 3.3 V — **needs level shifting** |
-| GPIO3 (RX0) | ← | D1 (TX) | 5 V ↔ 3.3 V — **needs level shifting** |
-| GND | — | GND | Mandatory |
+| ESP32-S3 | Pin | Direction | Uno | Notes |
+|---|---|---|---|---|
+| GPIO43 (TX0) | 40 | → | D0 (RX) | 3.3 V → 5 V, works directly |
+| GPIO44 (RX0) | 39 | ← | D1 (TX) | 5 V → 3.3 V — **needs a divider** |
+| GND | 21 | — | GND | Mandatory |
 
 Protocol: `0xAB <cmd> <val> 0xFF`, 4 bytes, no CRC.
 
-> **Caution:** UART0 is also the ESP32's USB/flash port. Disconnect the Uno's
-> TX line while flashing the ESP32, or the Uno will fight the programmer.
+> **Unplug the UNO's D1 lead while flashing the S3.** GPIO44 is shared with the
+> CH343 USB bridge's TX. With USB connected and the UNO's TX also connected,
+> two push-pull outputs drive the same line. Pull D1 (one wire) before flashing,
+> reconnect after. GPIO43 has no such problem — one driver, two listeners.
 
-### ESP32 ↔ Pico — UART2, 1000000 baud
+> **GPIO44 is not 5 V tolerant.** The Uno's TX is 5 V. Use a divider
+> (e.g. 10 kΩ / 20 kΩ) or a level shifter. The S3's TX → Uno RX needs nothing,
+> because 3.3 V clears the Uno's 0.6 × VCC threshold.
 
-| ESP32 | Direction | Pico | Notes |
-|---|---|---|---|
-| GPIO13 (RX2) | ← | GP0 (TX) | 3.3 V ↔ 3.3 V, direct |
-| GPIO14 (TX2) | → | GP1 (RX) | 3.3 V ↔ 3.3 V, direct |
-| GND | — | GND | Mandatory |
+### ESP32-S3 ↔ Pico — UART2, 1000000 baud
+
+| ESP32-S3 | Pin | Direction | Pico | Notes |
+|---|---|---|---|---|
+| GPIO13 (RX2) | 34 | ← | GP0 (TX) | 3.3 V ↔ 3.3 V, direct |
+| GPIO14 (TX2) | 35 | → | GP1 (RX) | 3.3 V ↔ 3.3 V, direct |
+| GND | — | — | GND | Mandatory |
 
 Protocol: `0xAC <cmd> <len> <payload…> <crc8> 0xFE`, CRC-8/ATM.
 
-> **GPIO16 and GPIO17 must not be used.** This board has PSRAM, and those are
-> its data lines. Driving GPIO16 as a UART RX corrupts the PSRAM interface; the
-> camera framebuffer is allocated in PSRAM, so the failure cascades into a
-> panic and bootloop. This was confirmed empirically — the first Pico attempt
-> used GPIO16 and bootlooped with no Pico attached.
+> **GPIO26–GPIO37 must not be used.** On the N16R8 these are the octal PSRAM
+> and SPI flash bus. Driving them corrupts PSRAM, and because the camera
+> framebuffer lives in PSRAM the failure cascades into a panic and bootloop.
+> This was confirmed empirically on the previous board, where GPIO16/17 were
+> the PSRAM lines.
+
+> **The Pico link is not currently wired.** It is on branch
+> `dev-pico-integration` and needs re-verification against the S3 pin map
+> before reconnecting.
 
 ---
 
@@ -108,49 +123,112 @@ I2C addresses: **LCD 0x27**, **iToF 0x29**.
 
 ---
 
-## ESP32-CAM
+## ESP32-S3-CAM (GOOUUU V1.5)
+
+Board: **ESP32-S3-WROOM-1 N16R8** — 16 MB flash, 8 MB octal PSRAM, OV2640 camera.
+Pinout source: the board's own documentation, which states the camera pinout is
+identical to `CAMERA_MODEL_ESP32S3_EYE` in the Arduino core's `camera_pins.h`.
 
 ### Camera — fixed internal wiring, do not reassign
 
 | GPIO | Signal |
 |---|---|
-| 32 | PWDN |
-| 0 | XCLK |
-| 26 | SIOD (SCCB data) |
-| 27 | SIOC (SCCB clock) |
-| 35 | Y9 |
-| 34 | Y8 |
-| 39 | Y7 |
-| 36 | Y6 |
-| 21 | Y5 |
-| 19 | Y4 |
-| 18 | Y3 |
-| 5 | Y2 |
-| 25 | VSYNC |
-| 23 | HREF |
-| 22 | PCLK |
+| — | PWDN (not connected, -1) |
+| — | RESET (not connected, -1) |
+| 15 | XCLK |
+| 4 | SIOD (SCCB data) |
+| 5 | SIOC (SCCB clock) |
+| 16 | Y9 (D7) |
+| 17 | Y8 (D6) |
+| 18 | Y7 (D5) |
+| 12 | Y6 (D4) |
+| 10 | Y5 (D3) |
+| 8 | Y4 (D2) |
+| 9 | Y3 (D1) |
+| 11 | Y2 (D0) |
+| 6 | VSYNC |
+| 7 | HREF |
+| 13 | PCLK |
 
 ### Other
 
 | GPIO | Signal | Notes |
 |---|---|---|
-| 4 | Flash LED | `ledcAttach(4, 5000, 8)` — 8-bit PWM at 5 kHz |
-| 1 | UART0 TX | Uno link + USB |
-| 3 | UART0 RX | Uno link + USB |
-| 13 | UART2 RX | Pico link |
-| 14 | UART2 TX | Pico link |
+| 48 | RGB NeoPixel | Addressable, driven by `neopixelWrite()` — **not** `ledcWrite()` |
+| 43 | UART0 TX | Uno link (pin 40) **and** CH343 USB ("TTL" port) |
+| 44 | UART0 RX | Uno link (pin 39) **and** CH343 USB ("TTL" port) — two drivers, see note |
+| 19, 20 | USB D-/D+ | Native USB ("OTG" port) |
+| 38, 39, 40 | SD card | SDMMC 1-bit |
+| 1, 2 | I²C QWIIC | SDA / SCL, exposed on the QWIIC header |
+| 3 | Switch | Boot-mode switch |
+| 45 | Shutter | Shutter button |
+| 46 | Shutter | Shutter button |
 
 ### Pins that must NOT be used
 
 | GPIO | Reason |
 |---|---|
-| **16, 17** | **PSRAM data lines on this board** — confirmed present (`/status` reports quality 12, the `psramFound()` branch) |
-| 6–11 | SPI flash |
+| **26–37** | **Octal PSRAM + SPI flash bus on N16R8.** Driving these corrupts PSRAM; the camera framebuffer lives in PSRAM, so the failure cascades into a panic and bootloop |
+| 22–25 | Do not exist on the S3 |
+| 33, 34 | Missing on this package |
 | 0 | Boot strapping |
-| 2 | Strapping, must be LOW at boot |
-| 12 | Strapping (MTDI), must be LOW at boot |
-| 15 | Strapping, must be HIGH at boot |
-| 33 | Free, kept as a spare |
+| 3 | Boot-mode switch |
+| 45, 46 | Strapping / shutter button |
+
+### Board options (required)
+
+```
+esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=default_8MB,CDCOnBoot=default
+```
+
+`PSRAM=opi` is mandatory — the N16R8 uses **octal** PSRAM. `PSRAM=enabled`
+(QSPI) reports 0 MB and the camera fails to allocate a framebuffer.
+
+`CDCOnBoot=default` keeps `Serial` on UART0, which is the CH343 "TTL" port — the
+same cable used for flashing. With `CDCOnBoot=cdc`, `Serial` moves to the native
+USB port and you see no logs unless you open a second COM port.
+
+### Camera: XCLK must be 20 MHz, not 16 MHz
+
+**This is the one setting that silently breaks the camera.** The OV3660 on this
+board does not produce frames at 16 MHz: `esp_camera_init()` succeeds, but every
+`esp_camera_fb_get()` returns NULL and the driver logs:
+
+```
+E (44860) gdma: gdma_disconnect(238): no peripheral is connected to the channel
+```
+
+Measured with a config sweep on the real board:
+
+| frame_size | fb_count | grab_mode | XCLK | Result |
+|---|---|---|---|---|
+| QVGA | 1 | WHEN_EMPTY | **20 MHz** | **5/5 frames** |
+| VGA | 1 | WHEN_EMPTY | 16 MHz | 0/5 |
+| VGA | 2 | LATEST | 16 MHz | 0/5 |
+| VGA | 2 | WHEN_EMPTY | 16 MHz | 0/5 |
+| VGA | 1 | LATEST | 16 MHz | 0/5 |
+| VGA | 2 | LATEST | **20 MHz** | **5/5 frames** |
+
+Every 16 MHz trial failed; every 20 MHz trial worked. The old ESP32-CAM used
+16 MHz, which is why the value was carried over — it is wrong for this board.
+
+### The sensor is an OV3660, not an OV2640
+
+The product listing says OV2640, but the sensor reports **PID 0x3660**. This
+matters for resolution limits and for any OV2640-specific register writes. The
+driver auto-detects it, so no code change is needed, but do not assume OV2640
+behaviour when tuning exposure or gain.
+
+### UART0 sharing with the USB bridge
+
+GPIO43/44 are UART0, which is also the CH343 USB bridge on the "TTL" port. The
+UNO link uses the same two pins, so:
+
+- **GPIO43 (TX0)** — one driver (the ESP32), two listeners (CH343 and UNO). Safe.
+- **GPIO44 (RX0)** — two drivers (CH343 TX and UNO TX). **Contention when USB is
+  plugged in and the UNO's D1 is connected.**
+
+Pull the UNO's **D1** lead before flashing. One wire, not the whole connector.
 
 ---
 
@@ -217,31 +295,33 @@ mitigation and has not yet been fitted.
 ## Quick reference — all pins at a glance
 
 ```
-UNO                          ESP32-CAM                 PICO
-───                          ─────────                 ────
-D0  UART RX ← ESP32 GPIO1    GPIO0  XCLK               GP0  UART TX → ESP32 GPIO13
-D1  UART TX → ESP32 GPIO3    GPIO1  UART0 TX → Uno D0  GP1  UART RX ← ESP32 GPIO14
-D2  74HC595 SHCP             GPIO3  UART0 RX ← Uno D1  GND  common
-D3  free                     GPIO4  Flash LED          GP26 Mic ADC
-D4  74HC595 STCP             GPIO5  camera Y2          3V3  Mic VCC
-D5  Motor PWM1               GPIO13 UART2 RX ← Pico
-D6  Motor PWM2               GPIO14 UART2 TX → Pico
-D7  Motor EN                 GPIO16 PSRAM - DO NOT USE
-D8  74HC595 DATA             GPIO17 PSRAM - DO NOT USE
-D9  Servo                    GPIO18 camera Y3
-D10 Flash LED                GPIO19 camera Y4
-D11 free                     GPIO21 camera Y5
-D12 HC-SR04 Trig             GPIO22 camera PCLK
-D13 HC-SR04 Echo             GPIO23 camera HREF
-A0  Line right               GPIO25 camera VSYNC
-A1  Line centre              GPIO26 camera SIOD
-A2  Line left                GPIO27 camera SIOC
-A3  Microphone               GPIO32 camera PWDN
-A4  I2C SDA (LCD+iToF)       GPIO33 free (spare)
-A5  I2C SCL (LCD+iToF)       GPIO34 camera Y8
-                             GPIO35 camera Y9
-                             GPIO36 camera Y6
-                             GPIO39 camera Y7
+UNO                          ESP32-S3-CAM              PICO
+───                          ────────────              ────
+D0  UART RX ← S3 GPIO43      GPIO4  camera SIOD        GP0  UART TX → S3 GPIO13
+D1  UART TX → S3 GPIO44      GPIO5  camera SIOC        GP1  UART RX ← S3 GPIO14
+D2  74HC595 SHCP             GPIO6  camera VSYNC       GND  common
+D3  free                     GPIO7  camera HREF        GP4  I2C SDA → LCD
+D4  74HC595 STCP             GPIO8  camera Y4          GP5  I2C SCL → LCD
+D5  Motor PWM1               GPIO9  camera Y3          GP26 Mic ADC
+D6  Motor PWM2               GPIO10 camera Y5          3V3  Mic VCC, LCD VCC
+D7  Motor EN                 GPIO11 camera Y2
+D8  74HC595 DATA             GPIO12 camera Y6
+D9  Servo                    GPIO13 camera PCLK / UART2 RX
+D10 Flash LED                GPIO14 UART2 TX → Pico GP1
+D11 free                     GPIO15 camera XCLK
+D12 HC-SR04 Trig             GPIO16 camera Y9
+D13 HC-SR04 Echo             GPIO17 camera Y8
+A0  Line right               GPIO18 camera Y7
+A1  Line centre              GPIO19 USB D-
+A2  Line left                GPIO20 USB D+
+A3  Microphone               GPIO21 free
+A4  I2C SDA (iToF)           GPIO26-37 PSRAM/FLASH - DO NOT USE
+A5  I2C SCL (iToF)           GPIO38-40 SD card
+                             GPIO42 free
+                             GPIO43 UART0 TX → Uno D0  (pin 40)
+                             GPIO44 UART0 RX ← Uno D1  (pin 39)
+                             GPIO47 free
+                             GPIO48 RGB NeoPixel
 ```
 
 ---
@@ -250,12 +330,15 @@ A5  I2C SCL (LCD+iToF)       GPIO34 camera Y8
 
 | Subsystem | Status |
 |---|---|
-| ESP32 ↔ Uno UART | Working |
-| ESP32 ↔ Pico UART | **Working** — 669 packets, 0 CRC errors |
-| Camera | Working (VGA, quality 12) |
+| ESP32-S3 ↔ Uno UART | **Untested** — UART0 (GPIO43/44), flashed 2026-11-20 |
+| ESP32-S3 ↔ Pico UART | **Not wired** — on branch `dev-pico-integration` |
+| Camera (S3) | **Working** — OV3660, VGA, 20 MHz XCLK, 43 frames streamed |
+| Web server (port 80) | **Working** — `/status`, `/capture`, `/logs` all 200 |
+| Stream server (port 81) | **Working** — ~100 KB/s |
+| LittleFS | **Working** — 1.5 MB image flashed at 0x670000 |
 | HC-SR04 | Working |
 | LCD | Working |
-| iToF | **Dead** — module failed 2026-11-13, replacement on order |
+| iToF | **Replaced** — VL53LDK (VL53L4CD) fitted 2026-11-15; firmware switched to the VL53L4CD library |
 | Microphone (Uno) | **Faulty** — reads flat 248–250 |
 | Microphone (Pico) | **Working** — level 55–88, varies with sound |
 | Motors | Working |

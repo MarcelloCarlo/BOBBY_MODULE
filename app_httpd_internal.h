@@ -26,6 +26,13 @@ constexpr int kFlashRampStep = 16;
 constexpr int kFlashRampDelayMs = 4;
 constexpr int kMaxJpegQuality = 63;  // matches the web UI slider range
 
+// Last brightness written to the local LED when useArduinoLED is false.
+//
+// The old code read this back from the LEDC peripheral with ledcRead(). On the
+// S3-CAM the onboard LED is an addressable NeoPixel driven by neopixelWrite(),
+// which has no readable state, so the value is tracked here instead.
+extern int lastLocalLedDuty;
+
 // ---------------------------------------------------------------------------
 // Handlers registered by startCameraServer()
 // ---------------------------------------------------------------------------

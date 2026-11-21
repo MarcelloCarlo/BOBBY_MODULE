@@ -8,7 +8,29 @@
 
 #define CAMERA_MODEL_AI_THINKER
 
-extern int gpLed = 4;
+// The UNO link is on UART0.
+//
+// On the S3-CAM, UART0 (GPIO43 TX / GPIO44 RX) is wired to the CH343 USB chip
+// on the "TTL" port. Using it for the robot means the UNO shares those two pins
+// with the USB bridge — exactly the situation on the old ESP32-CAM, and the
+// reason WIRING.md warns to unplug the UNO's TX lead while flashing.
+//
+// The alternative was UART1 on GPIO14/21, which keeps both USB ports free for
+// debugging while the robot runs. That costs two header pins and a second set
+// of wires; the simpler UART0 wiring was preferred, accepting the unplug.
+//
+// Serial0 is named explicitly rather than using Serial, so the robot link stays
+// on UART0 even if CDCOnBoot is later changed to route Serial to native USB.
+// With CDCOnBoot=default they are the same port anyway.
+HardwareSerial &robotSerial = Serial0;
+
+// The S3-CAM's onboard LED is an addressable RGB NeoPixel on GPIO48, not a
+// plain LED. GPIO4 is the camera's SIOD line here, so the old value would have
+// broken the camera's I2C bus the moment ledcAttach() touched it.
+extern int gpLed = 48;
+// Last brightness written to the local LED when useArduinoLED is false. The
+// S3-CAM's LED is a NeoPixel, so its state cannot be read back from hardware.
+int lastLocalLedDuty = 0;
 // extern is required so app_httpd.cpp can link to this (const defaults to
 // internal linkage in C++). true = Arduino drives the flash LED, false = the
 // ESP32-CAM onboard LED is used.
@@ -269,9 +291,11 @@ uint32_t getTofAgeMillis();
 
 void setup()
 {
-  Serial.begin(250000);
-  // Serial carries robot packets too; keep text diagnostics on Wi-Fi.
-  Serial.setDebugOutput(false);
+  // UART0 carries the robot link at 250000 baud. Text diagnostics go to Wi-Fi
+  // instead of Serial, because the UNO's packets share this port and would be
+  // corrupted by log output.
+  robotSerial.begin(250000);
+  robotSerial.setDebugOutput(false);
   beginBobbyLogCapture();
 
   firmwareResetReason = (uint32_t)esp_reset_reason();
@@ -316,14 +340,14 @@ void setup()
   {
     bobbyLog("Camera initialized without a sensor handle; adaptive quality will retry.");
   }
-  pinMode(gpLed, OUTPUT); // Light
-
-  // This is now depreciated
-  //  ledcSetup(7, 5000, 8);
-  //  ledcAttachPin(gpLed, 7);  //pin4 is LED
-
-  // New implementation
-  ledcAttach(gpLed, 5000, 8);
+  // The S3-CAM's onboard LED is an addressable RGB NeoPixel on GPIO48, not a
+  // plain LED. ledcAttach() cannot drive it — it needs the RMT-based
+  // neopixelWrite() from the core. The old ledcAttach(gpLed, ...) call would
+  // also have been wrong on this board for a second reason: GPIO4 is the
+  // camera's SIOD line, so attaching PWM to it breaks the camera's I2C bus.
+  //
+  // useArduinoLED is true, so the flash LED is driven by the Uno over the robot
+  // link and this local LED is only used for the startup blink.
 
   audioServer.begin();
   BaseType_t audioTaskResult = xTaskCreate(audioServerTask, "audioServer", 4096, NULL, 1, NULL);
@@ -332,12 +356,12 @@ void setup()
     bobbyLog("Audio server task creation failed");
   }
 
-  // ESP32's Hello notifier LED
+  // Startup notifier: five green blinks on the NeoPixel.
   for (int i = 0; i < 5; i++)
   {
-    ledcWrite(gpLed, 10); // flash led
+    neopixelWrite(gpLed, 0, 32, 0);
     delay(50);
-    ledcWrite(gpLed, 0);
+    neopixelWrite(gpLed, 0, 0, 0);
     delay(50);
   }
 
@@ -479,11 +503,11 @@ void sendRobotPacket(const uint8_t *data, size_t length)
 {
   if (robotSerialMutex == NULL)
   {
-    Serial.write(data, length);
+    robotSerial.write(data, length);
     return;
   }
   xSemaphoreTake(robotSerialMutex, portMAX_DELAY);
-  Serial.write(data, length);
+  robotSerial.write(data, length);
   xSemaphoreGive(robotSerialMutex);
 }
 
@@ -526,7 +550,7 @@ void checkManualMotionTimeout(uint32_t currentMillis)
   if (generationStillCurrent)
   {
     const uint8_t stopPacket[4] = {0xAB, 25, 0, 0xFF};
-    Serial.write(stopPacket, sizeof(stopPacket));
+    robotSerial.write(stopPacket, sizeof(stopPacket));
   }
 
   if (robotSerialMutex != NULL)
@@ -690,7 +714,7 @@ void serviceWifiRoaming(uint32_t currentMillis)
 void sendLcdPacketUnlocked(uint8_t model, uint8_t value)
 {
   uint8_t packet[4] = {0xAB, model, value, 0xFF};
-  Serial.write(packet, sizeof(packet));
+  robotSerial.write(packet, sizeof(packet));
 }
 
 void sendLcdTextUnlocked(const char *text)
@@ -838,9 +862,9 @@ uint8_t updateAudioCrc(uint8_t crc, uint8_t value)
 
 void receiveAudioPackets()
 {
-  while (Serial.available() > 0)
+  while (robotSerial.available() > 0)
   {
-    uint8_t value = (uint8_t)Serial.read();
+    uint8_t value = (uint8_t)robotSerial.read();
 
     switch (audioParserState)
     {

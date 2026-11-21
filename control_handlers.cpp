@@ -200,13 +200,19 @@ static int handleFlashCmd(CmdContext &ctx) {
   } else {
     // Ramp up in small steps to soften the current step on the supply rail;
     // turning the LED down can stay immediate.
-    int currentDuty = (int)ledcRead(gpLed);
+    //
+    // This branch is only reachable when useArduinoLED is false. On the S3-CAM
+    // the onboard LED is an addressable NeoPixel, so it is driven with
+    // neopixelWrite() rather than the LEDC peripheral. ledcRead()/ledcWrite()
+    // would silently do nothing here.
+    int currentDuty = lastLocalLedDuty;
     while (currentDuty < val) {
       currentDuty = (val - currentDuty > kFlashRampStep) ? currentDuty + kFlashRampStep : val;
-      ledcWrite(gpLed, currentDuty);
+      neopixelWrite(gpLed, currentDuty, currentDuty, currentDuty);
       delay(kFlashRampDelayMs);
     }
-    ledcWrite(gpLed, val);
+    neopixelWrite(gpLed, val, val, val);
+    lastLocalLedDuty = val;
   }
   bobbyLogf("Flash LED set to %d.", val);
   return 0;
