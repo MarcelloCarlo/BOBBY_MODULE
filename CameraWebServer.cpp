@@ -140,14 +140,15 @@ bool CameraWebServer_init()
   s->set_framesize(s, frameSize);
 
   s->set_vflip(s, unflipImage); // Flip
-  s->set_hmirror(s, 1);         // Mirror
+  s->set_hmirror(s, unflipImage);         // Mirror
 
   // The new sensor is so fucking dark as fuck
-  s->set_gain_ctrl(s, 1);     // auto gain on
+  //s->set_gain_ctrl(s, 1);     // auto gain on
   s->set_exposure_ctrl(s, 1); // auto exposure on
   s->set_awb_gain(s, 1);      // Auto White Balance enable (0 or 1)
+
   // s->set_brightness(s, 1);
-  //  s->set_gainceiling(s, ceilingGain);
+  s->set_gainceiling(s, ceilingGain);
   //  s->set_agc_gain(s, 25);
   //  s->set_brightness(s, 2);
   //  s->set_ae_level(s, 2);

@@ -12,7 +12,7 @@ extern int gpLed = 4;
 // extern is required so app_httpd.cpp can link to this (const defaults to
 // internal linkage in C++). true = Arduino drives the flash LED, false = the
 // ESP32-CAM onboard LED is used.
-extern const bool useArduinoLED = true;
+extern const bool useArduinoLED = false;
 
 // Wifi
 //
