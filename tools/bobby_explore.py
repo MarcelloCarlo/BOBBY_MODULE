@@ -635,6 +635,8 @@ def main():
     last_log_at = -999.0
     total_forward = total_avoid = total_steer = 0
     total_unstuck = total_blind = total_rear_blocked = 0
+    total_corner_escapes = 0
+    last_corner_escape_at = -999
     stuck_streak = 0
     last_move_tof = None
     last_move_us = None
@@ -953,18 +955,64 @@ def main():
                     total_rear_blocked += 1
                 time.sleep(0.25)
 
-                # Alternate turn direction and arc/spin so a corner is not
-                # always taken the same way.
-                use_arc = total_avoid % 2 == 1
-                if use_arc:
-                    arc = "2" if total_avoid % 4 == 1 else "4"
-                    send("car", arc)
-                    time.sleep(args.spin_ms * 1.4 / 1000.0)
+                # Corner-trap detection. When the rear is repeatedly unsafe
+                # the robot is boxed in: every avoid turns a little, but not
+                # enough to bring clear floor into view, so the next
+                # iteration hits the same wall. The escape is a full
+                # maneuver: back out first (the front is close, so reversing
+                # is backing AWAY from the visible hazard and is safe even
+                # when the flanks are intruded), then a long turn that
+                # alternates direction each escape so the robot cannot orbit
+                # the same corner forever.
+                #
+                # The turn uses the per-motor-group command for an
+                # asymmetric pivot when the firmware supports it: outer
+                # wheels fast, inner wheels slow turns tighter than a
+                # symmetric spin at the same speed.
+                corner_trapped = total_rear_blocked >= 6 and (total_avoid - last_corner_escape_at) >= 6
+                if corner_trapped:
+                    log(
+                        f"  CORNER TRAP: {total_rear_blocked} refused reverses; "
+                        f"executing decisive escape"
+                    )
+                    # Back out: front is close, so this is away from the
+                    # visible hazard. Bounded and slow.
+                    send("car", 5)
+                    time.sleep(0.9)
+                    send("car", 3)
+                    time.sleep(0.3)
+
+                    # Long turn, alternating direction per escape.
+                    turn = "2" if total_corner_escapes % 2 == 0 else "4"
+                    if status is not None and status.get("motorSpeed") is not None:
+                        # Asymmetric pivot: left/right at different speeds.
+                        if turn == "2":
+                            send("motorgroup", "5,200")   # left fast
+                            send("motorgroup", "10,90")   # right slow
+                        else:
+                            send("motorgroup", "5,90")    # left slow
+                            send("motorgroup", "10,200")  # right fast
+                    send("car", turn)
+                    time.sleep(args.spin_ms * 4.0 / 1000.0)
+                    send("car", 3)
+                    if status is not None and status.get("motorSpeed") is not None:
+                        send("motorgroup", "15,255")  # restore symmetric
+                    time.sleep(0.4)
+                    last_corner_escape_at = total_avoid
+                    total_corner_escapes += 1
                 else:
-                    send("car", 15)
-                    time.sleep(args.spin_ms / 1000.0)
-                send("car", 3)
-                time.sleep(0.35)
+                    # Alternate turn direction and arc/spin so a corner is not
+                    # always taken the same way.
+                    use_arc = total_avoid % 2 == 1
+                    if use_arc:
+                        arc = "2" if total_avoid % 4 == 1 else "4"
+                        send("car", arc)
+                        time.sleep(args.spin_ms * 1.4 / 1000.0)
+                    else:
+                        send("car", 15)
+                        time.sleep(args.spin_ms / 1000.0)
+                    send("car", 3)
+                    time.sleep(0.35)
                 total_avoid += 1
 
             save_model()
@@ -1003,7 +1051,7 @@ def main():
                     f"t={elapsed:5.0f}s {action:<8} {reason:<24} "
                     f"fwd={total_forward} avoid={total_avoid} steer={total_steer} "
                     f"stuck={total_unstuck} blind={total_blind} rearX={total_rear_blocked} "
-                    f"usReuse={us_stale_reuse} | {learned}"
+                    f"corner={total_corner_escapes} usReuse={us_stale_reuse} | {learned}"
                 )
 
     except KeyboardInterrupt:
@@ -1016,7 +1064,7 @@ def main():
         log(
             f"=== END: fwd={total_forward} avoid={total_avoid} steer={total_steer} "
             f"stuck={total_unstuck} blind={total_blind} rearX={total_rear_blocked} "
-            f"usReuse={us_stale_reuse} frames={frame_index} ==="
+            f"corner={total_corner_escapes} usReuse={us_stale_reuse} frames={frame_index} ==="
         )
         log(
             f"learned: clear(m={model.clear_bright} s={model.clear_std} n={model.clear_n}) "

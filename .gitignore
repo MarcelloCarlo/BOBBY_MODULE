@@ -9,3 +9,4 @@ runs/
 # WiFi credentials. secrets.example.h is the committed template; secrets.h
 # holds the real values and must never be committed.
 secrets.h
+tools/__pycache__
