@@ -73,6 +73,8 @@ constexpr uint8_t kCmdUltrasonic = BobbyProtocol::kBobbyCmdUltrasonic;
 constexpr uint8_t kCmdToFDistance = BobbyProtocol::kBobbyCmdToFDistance;
 constexpr uint8_t kCmdTofStatus = BobbyProtocol::kBobbyCmdTofStatus;
 constexpr uint8_t kCmdI2cScan = BobbyProtocol::kBobbyCmdI2cScan;
+constexpr uint8_t kCmdSpeedEcho = BobbyProtocol::kBobbyCmdSpeedEcho;
+constexpr uint8_t kCmdMotorGroup = BobbyProtocol::kBobbyCmdMotorGroup;
 constexpr uint8_t kI2cLcdPresent = BobbyProtocol::kBobbyI2cLcdPresent;
 constexpr uint8_t kI2cTofPresent = BobbyProtocol::kBobbyI2cTofPresent;
 constexpr uint8_t kTofAbsent = BobbyProtocol::kBobbyTofAbsent;
@@ -146,6 +148,14 @@ unsigned long lastTofSendMillis = 0;
 const unsigned long TOF_SEND_INTERVAL_MS = 200;
 const uint16_t TOF_MAX_VALID_MM = 1300; // VL53L4CD reliable range indoors
 
+// Motor speed echo. The speed lives in RAM and reverts to the compile-time
+// default on a brownout reset, which is faster than the ESP32's session
+// boundary. Reporting it every 2 s lets the ESP32 expose the live value on
+// /status, so the runner can detect a revert and re-apply the desired speed
+// within seconds instead of waiting for the next session.
+unsigned long lastSpeedEchoMillis = 0;
+const unsigned long SPEED_ECHO_INTERVAL_MS = 2000;
+
 // I2C bus health.
 //
 // i2cBusRecover() used to be called only from initTofWithRetry() at startup, so
@@ -171,6 +181,9 @@ char buffer[52];
 unsigned char prevc = 0;
 bool isStart = false;
 byte dataLen = 0, index_a = 0;
+// Pending group mask for the two-packet kBobbyCmdMotorGroup sequence.
+// Zero means "no mask waiting", which is also the idle state.
+byte pendingGroupMask = 0;
 
 void lcdWriteNibble(byte nibble, bool data)
 {
@@ -487,6 +500,16 @@ void loop()
     sendTofStatus();
   }
 
+  // Echo the motor speed so the ESP32 can detect a brownout revert. The
+  // speed lives in RAM and resets to the compile-time default on power loss;
+  // without this the runner cannot tell until the next session boundary.
+  if (millis() - lastSpeedEchoMillis >= SPEED_ECHO_INTERVAL_MS)
+  {
+    lastSpeedEchoMillis = millis();
+    byte speedPacket[4] = {0xAB, kCmdSpeedEcho, (byte)speeds, 0xFF};
+    Serial.write(speedPacket, sizeof(speedPacket));
+  }
+
   switch (model_var)
   {
   case 0:
@@ -791,6 +814,42 @@ void Motor(int Dir, int Speed)
   digitalWrite(STCP_PIN, LOW);
   shiftOut(DATA_PIN, SHCP_PIN, MSBFIRST, Dir);
   digitalWrite(STCP_PIN, HIGH);
+}
+
+// Per-motor-group speed. The 4-bit mask selects which groups the speed
+// applies to (bit0 FL, bit1 FR, bit2 RL, bit3 RR); groups not in the mask
+// keep their current speed.
+//
+// The hardware has two PWM channels: D5 drives the left side and D6 the
+// right. So the four groups collapse to two speeds in practice — a mask
+// naming any left group sets D5, any right group sets D6. The full 4-bit
+// mask is kept so the protocol is already correct for a future board with
+// four PWM channels.
+//
+// This is additive and does not touch the direction latch: the current
+// direction byte stays whatever the last Motor() call set. Callers that want
+// a direction change still use Motor(); this is for differential speed
+// tricks (arc turns, drift compensation) on top of an established direction.
+void MotorGroup(byte mask, int Speed)
+{
+  if (Speed < 0)
+    Speed = 0;
+  else if (Speed > 255)
+    Speed = 255;
+
+  digitalWrite(EN_PIN, LOW);
+
+  // Left side: front-left (0x01) or rear-left (0x04).
+  if (mask & 0x05)
+  {
+    analogWrite(PWM1_PIN, Speed);
+  }
+
+  // Right side: front-right (0x02) or rear-right (0x08).
+  if (mask & 0x0A)
+  {
+    analogWrite(PWM2_PIN, Speed);
+  }
 }
 
 // SR04 Ultrasonic Measurement (Based on the App version with timeout)[cite: 2]
@@ -1184,6 +1243,25 @@ void RXpack_func()
             // Must be handled before the shared val/active_source assignment
             // below: a brightness value must never leak into the motor path.
             setFlashLed(packetValue);
+            continue;
+          }
+          if (Model == kCmdMotorGroup)
+          {
+            // Per-motor-group speed. The 4-byte packet carries one value
+            // byte, but the command needs two (mask + speed), so it arrives
+            // as a pair: the first packet carries the group mask, the second
+            // the speed. A pending mask with no speed yet does nothing; a
+            // speed with no mask applies to no group. This keeps the frame
+            // format unchanged for every other command.
+            if (pendingGroupMask == 0)
+            {
+              pendingGroupMask = packetValue;
+            }
+            else
+            {
+              MotorGroup(pendingGroupMask, packetValue);
+              pendingGroupMask = 0;
+            }
             continue;
           }
           val = packetValue;

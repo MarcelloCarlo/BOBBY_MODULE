@@ -54,6 +54,10 @@ param(
     # (runs/learn-seed.json) or re-measure with bobby-map-analyze.ps1.
     [double]$DarkSceneMean = 60.0,
     [int]$UltrasonicFloorCm = 45,
+    # Slow-down band. Inside this range the robot halves its burst before the
+    # hard stop at UltrasonicFloorCm, so a fast approach has time to correct.
+    # The new motors are quicker than the old ones, so the extra margin matters.
+    [int]$SlowApproachCm = 80,
     [int]$SweepEveryMoves = 4,
     [int]$ReverseMs = 400,
     # Camera angle. MEASURED on this robot (2026-11-14): only 40-45 sees the
@@ -751,9 +755,21 @@ try {
         #   tof beyond range + us 255     -> camera decides
         #   tof beyond range + us clear   -> CLEAR
         #   tof invalid (sensor absent)   -> fall back to ultrasonic only
+        #
+        #   CAMERA VETO: the camera sees the floor band, which the distance
+        #   sensors cannot. A dark/busy band with both sensors reporting clear
+        #   is the classic absorbing-obstacle signature (rope posts, pet fur,
+        #   soft furnishings swallow the ultrasonic echo and sit below the
+        #   ToF's range gate). The camera therefore gets a veto whenever it
+        #   judges the band blocked, not only when both sensors are blind.
         $action = 'forward'
         $reason = ''
         $thought = ''
+
+        # The closest trustworthy reading, used for the slow-approach band.
+        $frontCm = -1
+        if ($tofValid -and $tofCm -lt 255) { $frontCm = $tofCm }
+        elseif ($usValid -and $usMedian -lt 255) { $frontCm = $usMedian }
 
         if (-not $tofValid -and -not $usValid) {
             $action = 'stop'
@@ -772,35 +788,31 @@ try {
             $reason = "us $($usMedian)cm"
             $thought = "us $($usMedian)cm"
         }
+        elseif ($camBlocked) {
+            # CAMERA VETO: both distance sensors report clear, but the floor
+            # band looks blocked. This is the absorbing-obstacle case, and it
+            # is also what a low lip or rug edge looks like — anything the
+            # ultrasonic echoes over and the ToF gates out. The camera is the
+            # only sensor that can see it, so it wins.
+            $action = 'avoid'
+            $reason = "cam veto $camDetail"
+            $thought = 'cam blocked'
+        }
         elseif ($tofValid -and $tofCm -eq 255 -and $usCm -eq 255) {
-            # Both report nothing in range. The camera decides whether to
-            # creep forward or treat it as an absorbing obstacle.
-            if ($camBlocked) {
-                $action = 'avoid'
-                $reason = "both 255 + cam $camDetail"
-                $thought = 'absorbing obj'
-            }
-            else {
-                $action = 'probe'
-                $reason = "both 255 + cam clear"
-                $thought = 'probing'
-            }
+            # Both report nothing in range and the camera agrees: creep rather
+            # than drive at full speed, because "no echo" is not "clear".
+            $action = 'probe'
+            $reason = "both 255 + cam clear"
+            $thought = 'probing'
         }
         elseif (-not $tofValid -and $usCm -eq 255) {
             # iToF is absent AND the ultrasonic reports no echo. 255 does NOT
             # mean clear: rope posts, pet fur and soft furnishings absorb the
             # echo. With no primary sensor to disambiguate, the camera is the
             # only evidence left, so creep rather than drive at full speed.
-            if ($camBlocked) {
-                $action = 'avoid'
-                $reason = "us 255 + cam $camDetail"
-                $thought = 'absorbing obj'
-            }
-            else {
-                $action = 'probe'
-                $reason = 'us 255 + cam clear'
-                $thought = 'probing'
-            }
+            $action = 'probe'
+            $reason = 'us 255 + cam clear'
+            $thought = 'probing'
         }
         else {
             $action = 'forward'
@@ -831,6 +843,16 @@ try {
                 $reason = "both sides $sideDetail"
                 $thought = 'narrow gap'
             }
+        }
+
+        # ---- SLOW APPROACH ----
+        # Inside the slow band the burst is halved before the hard stop at
+        # UltrasonicFloorCm. The new motors are fast enough that a full burst
+        # from 80 cm can carry the robot into an obstacle before the next
+        # perception cycle; halving the burst gives the correction time to land.
+        # A probe burst is already short, so it is not reduced further.
+        if (($action -eq 'forward') -and ($frontCm -ge 0) -and ($frontCm -lt $SlowApproachCm)) {
+            $thought = "slow $($frontCm)cm"
         }
 
         # ---- FREQUENT FLOOR CHECK ----
@@ -906,6 +928,14 @@ try {
             # evidence alone, so cover less ground before re-checking.
             $burst = if ($action -eq 'probe') { [int]($BurstMs * 0.5) } else { $BurstMs }
 
+            # Slow-approach band: inside SlowApproachCm the burst is halved so
+            # the robot covers less ground before the next perception cycle.
+            # The new motors are fast; a full burst from 80 cm can carry the
+            # chassis into the obstacle the sensors already see.
+            if ($action -eq 'forward' -and ($frontCm -ge 0) -and ($frontCm -lt $SlowApproachCm)) {
+                $burst = [int]($burst * 0.5)
+            }
+
             # Record the distance before moving so the next iteration can tell
             # whether the robot actually travelled.
             if ($tofValid -and $tofCm -lt 255) { $lastMoveTof = $tofCm }
@@ -947,7 +977,7 @@ try {
                 # Level 1: reverse hard, then forward hard. Rocking frees a
                 # wheel caught on a lip or rug edge. The reverse is gated on
                 # rear safety like every other reverse.
-                Send-Cmd 'speed' '220'
+                Send-Cmd 'speed' '180'
                 $null = Invoke-SafeReverse 600 $band $sideLeft $sideRight $tofCm
                 Send-Cmd 'car' '1'
                 Start-Sleep -Milliseconds 600
@@ -956,7 +986,7 @@ try {
             }
             elseif ($level -eq 1) {
                 # Level 2: spin in place both ways to break static friction.
-                Send-Cmd 'speed' '220'
+                Send-Cmd 'speed' '180'
                 Send-Cmd 'car' '15'
                 Start-Sleep -Milliseconds 700
                 Send-Cmd 'car' '3'
@@ -972,7 +1002,7 @@ try {
                 # forward and two sideways, so the chassis slides off the lip
                 # instead of pushing into it. All four diagonals are tried
                 # because the weak right motor makes them unequal.
-                Send-Cmd 'speed' '220'
+                Send-Cmd 'speed' '180'
                 foreach ($diag in '6', '7', '8', '9') {
                     Send-Cmd 'car' $diag
                     Start-Sleep -Milliseconds 550
@@ -985,7 +1015,7 @@ try {
                 # Level 4: full escape — back off and turn to a new heading.
                 # The reverse is gated on rear safety; if it is refused, the
                 # spin alone still changes heading, which is the useful part.
-                Send-Cmd 'speed' '220'
+                Send-Cmd 'speed' '180'
                 $null = Invoke-SafeReverse 900 $band $sideLeft $sideRight $tofCm
                 Send-Cmd 'car' '15'
                 Start-Sleep -Milliseconds 900
@@ -1117,3 +1147,4 @@ finally {
     Write-Log "learned: clear(m=$($model.clearMean) s=$($model.clearStd) n=$($model.clearN)) block(m=$($model.blockMean) s=$($model.blockStd) n=$($model.blockN))"
     Write-Log "elapsed=$([math]::Round($sw.Elapsed.TotalMinutes,1)) min"
 }
+

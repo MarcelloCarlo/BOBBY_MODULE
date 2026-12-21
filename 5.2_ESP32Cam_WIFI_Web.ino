@@ -137,6 +137,7 @@ const uint8_t APP_ULTRASONIC = BobbyProtocol::kBobbyCmdUltrasonic;
 const uint8_t APP_TOF = BobbyProtocol::kBobbyCmdToFDistance;
 const uint8_t APP_TOF_STATUS = BobbyProtocol::kBobbyCmdTofStatus;
 const uint8_t APP_I2C_SCAN = BobbyProtocol::kBobbyCmdI2cScan;
+const uint8_t APP_SPEED_ECHO = BobbyProtocol::kBobbyCmdSpeedEcho;
 
 // Latest ultrasonic distance reported by the Arduino, in cm. 255 means "no
 // echo / out of range". Guarded by a critical section because the serial
@@ -160,6 +161,20 @@ volatile uint8_t tofStatus = 255;
 // I2C bus scan bitmask from the Arduino: bit 0 = LCD at 0x27 answered,
 // bit 1 = VL53L0X at 0x29 answered. 255 = not reported yet.
 volatile uint8_t i2cScan = 255;
+
+// Motor speed as reported by the Uno. 255 = not reported yet (firmware older
+// than the echo). This is what /status exposes so the runner can detect a
+// brownout revert: the Uno's speed lives in RAM and resets to its compile-time
+// default on power loss, which is faster than the runner's session boundary.
+volatile uint8_t reportedSpeed = 255;
+
+uint8_t getReportedSpeed()
+{
+  portENTER_CRITICAL(&telemetryMux);
+  const uint8_t value = reportedSpeed;
+  portEXIT_CRITICAL(&telemetryMux);
+  return value;
+}
 
 uint8_t getI2cScan()
 {
@@ -935,6 +950,10 @@ void receiveAudioPackets()
         else if (telemetryCommand == APP_I2C_SCAN)
         {
           i2cScan = telemetryValue;
+        }
+        else if (telemetryCommand == APP_SPEED_ECHO)
+        {
+          reportedSpeed = telemetryValue;
         }
         portEXIT_CRITICAL(&telemetryMux);
       }

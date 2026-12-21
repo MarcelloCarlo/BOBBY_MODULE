@@ -1147,6 +1147,48 @@ before trusting any learned model.
   5 V rail with the ESP32-CAM, add a capacitor or give it its own supply,
   otherwise brownouts will return.
 
+## Per-motor-group speed control (2026-12-21)
+
+Added for future use; nothing calls it yet. The existing `speed` command and
+`Motor()` path are unchanged and remain the normal way to drive.
+
+**Protocol:** `kBobbyCmdMotorGroup = 41`. The 4-byte packet carries one value
+byte, but the command needs two (mask + speed), so it arrives as a **pair of
+packets on the same command**: mask first, then speed. The Uno latches the
+mask in `pendingGroupMask` and applies it when the speed arrives. A mask with
+no speed does nothing; a speed with no mask applies to no group.
+
+**Mask bits:**
+
+| Bit | Group |
+|---|---|
+| 0x01 | front-left |
+| 0x02 | front-right |
+| 0x04 | rear-left |
+| 0x08 | rear-right |
+
+**HTTP:** `/control?var=motorgroup&val=<mask>,<speed>` — e.g. `val=5,180`
+sets the left side (FL+RL = 0x05) to 180.
+
+**Hardware reality:** the Uno has two PWM channels (D5 = left side, D6 =
+right side), so the four groups collapse to two speeds. The full 4-bit mask
+is kept so the protocol is already correct for a future board with four PWM
+channels. Adding per-wheel PWM would need D3/D11, which are Timer2 pins
+already used by the mic sampler ISR and the flash LED PWM.
+
+**Uno:** `MotorGroup(mask, speed)` writes the matching PWM pin(s) only. It
+does **not** touch the direction latch — the current direction byte stays
+whatever the last `Motor()` call set. This is for differential-speed tricks
+(arc turns, drift compensation) on top of an established direction.
+
+**What it enables:**
+- Arc turns instead of spin-then-drive
+- Drift compensation for the weak right motor
+- Asymmetric pivot turns during avoids
+- Proper mecanum strafing (the wheels are wasted on spin turns today)
+
+Compiles: ESP32 1,092,157 B (83%), Uno 15,878 B (49%) / 985 B RAM (48%).
+
 ## Safe resume prompt
 
 > Read `AI_HANDOFF.md`, then inspect the current source and `git status` before

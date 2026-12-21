@@ -148,6 +148,18 @@ try {
             Write-Auto "  WARNING: weak link rssi=$($pre.rssi) (floor $MinRssi)"
         }
 
+        # Live motor-speed check. The Uno echoes its speed every 2 s, so a
+        # brownout revert (speed back to the compile-time default) is visible
+        # here instead of only at the next session boundary. 255 means the
+        # echo has not arrived yet (older firmware), in which case re-apply
+        # unconditionally — the command is idempotent.
+        $reportedSpeed = if ($null -ne $pre.motorSpeed) { [int]$pre.motorSpeed } else { 255 }
+        if ($reportedSpeed -ne $Speed) {
+            Write-Auto "  SPEED DRIFT: robot reports $reportedSpeed, expected $Speed; re-applying"
+            Send-Cmd 'speed' "$Speed"
+            Start-Sleep -Milliseconds 400
+        }
+
         # tofAgeMs is uint32 and uses 0xFFFFFFFF for "never received", which
         # overflows a signed [int] cast. Compare as double instead.
         if ([double]$pre.tofAgeMs -gt 2000) {

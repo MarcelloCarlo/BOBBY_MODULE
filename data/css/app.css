@@ -75,3 +75,165 @@
         padding-right: 0.3rem;
     }
 }
+
+/* ---------------------------------------------------------------------------
+   Landscape phone — split two-handed gamepad layout
+   ---------------------------------------------------------------------------
+
+   A phone in landscape gives roughly 640-930 x 360-430 CSS px. The portrait
+   layout stacks everything in one column with a sticky feed, which in landscape
+   spends half the height on the pinned video and pushes the controls below the
+   fold. You cannot scroll while gripping the phone with two hands, so the
+   controls have to be on screen at once.
+
+   This layout splits the motor controls across both thumbs, with the video
+   feed in the middle:
+
+       +--------+---------------------+--------+
+       | LEFT   |       VIDEO         | RIGHT  |
+       | thumb  |    + metrics        | thumb  |
+       |        |                     |        |
+       | ⟲ Left |   ┌───────────┐     | ↖ ↑ ↗ |
+       | ⟳ Right|   │  stream   │     | ← ↓ → |
+       |        |   └───────────┘     |        |
+       |        |   Feed Freeze Stop  | modes  |
+       +--------+---------------------+--------+
+
+   The buttons are duplicates of the portrait ones with -l suffixed ids, so
+   motor.js binds both copies and whichever is visible works. The portrait
+   movement pad is hidden in landscape and vice versa.
+
+   Scoped to `orientation: landscape` AND `max-height: 500px` so tablets and
+   desktops keep the existing layout untouched.
+   --------------------------------------------------------------------------- */
+
+/* Hidden everywhere except the landscape media query below. */
+.landscape-split {
+    display: none;
+}
+
+@media (orientation: landscape) and (max-height: 500px) {
+    /* The portrait movement pad and the stacked layout are replaced wholesale.
+       The settings column is the second .col-lg-6 sibling; it has no id, so it
+       is targeted by structure. The AI metrics card sits above the split and
+       would push it below the fold, so it is hidden as well — the four metric
+       values are readable from the navbar RSSI badge while driving. */
+    #manual-controls,
+    #stream-container,
+    .stream-sticky,
+    .col-lg-6:not(#manual-controls),
+    .bobby-metrics,
+    .form > .col-12.mb-3,
+    .accordion,
+    .device-log-widget {
+        display: none !important;
+    }
+
+    .landscape-split {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 2.2fr) minmax(0, 1fr);
+        grid-template-areas: "left center right";
+        gap: 0.5rem;
+        /* dvh, not vh: mobile browsers shrink the viewport when the URL bar
+           appears, and vh would overflow behind it. */
+        height: calc(100dvh - 2.8rem);
+        margin-top: 0.25rem;
+    }
+
+    .split-left {
+        grid-area: left;
+        display: flex;
+        flex-direction: column;
+        justify-content: flex-end;
+        min-height: 0;
+    }
+
+    .split-center {
+        grid-area: center;
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+    }
+
+    .split-right {
+        grid-area: right;
+        display: flex;
+        flex-direction: column;
+        justify-content: flex-end;
+        min-height: 0;
+    }
+
+    /* Turn buttons: large, stacked, easy to hold with the left thumb. */
+    .split-left .btn {
+        min-height: 3.4rem;
+        font-size: 1rem;
+        font-weight: 600;
+    }
+
+    /* Drive pad: 3x2 grid of arrows, right thumb. */
+    .split-right .btn {
+        min-height: 3.4rem;
+        font-size: 1.25rem;
+        font-weight: 700;
+        line-height: 1;
+        padding: 0.25rem;
+    }
+
+    .split-right .d-flex {
+        gap: 0.35rem;
+    }
+
+    .split-right .d-grid {
+        gap: 0.35rem;
+    }
+
+    /* The video fills the middle column. */
+    #stream-l {
+        flex: 1 1 auto;
+        min-height: 0;
+        width: 100%;
+        object-fit: contain;
+        background-color: #000;
+        max-height: calc(100dvh - 7.5rem);
+    }
+
+    .split-center .stream-toolbar .btn {
+        min-height: 2.1rem;
+        font-size: 0.7rem;
+        padding: 0.15rem 0.3rem;
+    }
+
+    /* Mode buttons under the right thumb's drive pad. */
+    .split-modes {
+        display: flex;
+        gap: 0.3rem;
+        margin-top: 0.4rem;
+    }
+
+    .split-modes .btn {
+        min-height: 2.2rem;
+        font-size: 0.68rem;
+        padding: 0.15rem 0.25rem;
+        line-height: 1.1;
+    }
+
+    /* The navbar shrinks to reclaim height. */
+    .navbar {
+        padding-top: 0.15rem;
+        padding-bottom: 0.15rem;
+    }
+
+    .navbar-brand {
+        font-size: 0.95rem;
+    }
+
+    body > .container {
+        max-width: 100%;
+        padding-left: 0.35rem;
+        padding-right: 0.35rem;
+    }
+
+    .form {
+        margin: 0;
+    }
+}

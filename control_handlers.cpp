@@ -35,6 +35,7 @@ extern uint8_t getTofDistanceCm();
 extern uint32_t getTofAgeMillis();
 extern uint8_t getTofStatus();
 extern uint8_t getI2cScan();
+extern uint8_t getReportedSpeed();
 
 // Motor direction values and App protocol commands come from the shared
 // BobbyProtocol library so the ESP32 and Arduino sides cannot drift apart.
@@ -224,6 +225,36 @@ static int handleSpeedCmd(CmdContext &ctx) {
   return 0;
 }
 
+// Per-motor-group speed. The value packs the group mask in the high nibble
+// and the speed in the low nibble is NOT enough (speed needs 0-255), so the
+// value is instead "mask,speed" as decimal text: "5,180" = left side at 180.
+//
+// The Uno consumes this as two packets on the same command: mask first, then
+// speed. See kBobbyCmdMotorGroup in BobbyProtocol.h for the mask bits.
+static int handleMotorGroupCmd(CmdContext &ctx) {
+  int mask = -1;
+  int speed = -1;
+  char *comma = strchr(ctx.value, ',');
+  if (comma != NULL) {
+    *comma = '\0';
+    mask = atoi(ctx.value);
+    speed = atoi(comma + 1);
+  }
+  if (mask < 0 || mask > 15 || speed < 0 || speed > 255) {
+    return -1;
+  }
+
+  // Mask packet, then speed packet. The Uno latches the mask and applies it
+  // when the speed arrives; a mask with no speed does nothing.
+  ctx.txdata[1] = BobbyProtocol::kBobbyCmdMotorGroup;
+  ctx.txdata[2] = (byte)mask;
+  sendRobotPacket(ctx.txdata, 4);
+
+  ctx.txdata[2] = (byte)speed;
+  sendRobotPacket(ctx.txdata, 4);
+  return 0;
+}
+
 static int handleServoCmd(CmdContext &ctx) {
   int val = ctx.val;
   if (val > 180)
@@ -300,6 +331,7 @@ static const struct {
   { "quality", handleQualityCmd },
   { "flash", handleFlashCmd },
   { "speed", handleSpeedCmd },
+  { "motorgroup", handleMotorGroupCmd },
   { "servo", handleServoCmd },
   { "model", handleModelCmd },
   { "car", handleCarCmd },
@@ -415,6 +447,8 @@ esp_err_t status_handler(httpd_req_t *req) {
               (unsigned long)getTofAgeMillis(),
               (unsigned)getTofStatus(),
               (unsigned)getI2cScan());
+  APPEND_JSON(",\"motorSpeed\":%u",
+              (unsigned)getReportedSpeed());
 
   #undef APPEND_JSON
 

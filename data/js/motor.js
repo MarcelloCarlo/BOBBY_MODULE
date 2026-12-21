@@ -8,7 +8,19 @@ const CAR_COMMANDS = {
     turnright: 2,
     leftdown: 8,
     backward: 5,
-    rightdown: 9
+    rightdown: 9,
+    // Landscape split-layout copies. Same commands, -l suffixed ids, so both
+    // the portrait pad and the landscape gamepad stay bound.
+    'Contrarotate-l': 15,
+    'clockwise-l': 10,
+    'leftup-l': 6,
+    'forward-l': 1,
+    'rightup-l': 7,
+    'turnleft-l': 4,
+    'turnright-l': 2,
+    'leftdown-l': 8,
+    'backward-l': 5,
+    'rightdown-l': 9
 };
 const MOVEMENT_RENEW_INTERVAL_MS = 300;
 
@@ -153,7 +165,12 @@ export function initMotorControls() {
         ['model1', 'car', 11],
         ['model2', 'model', 2],
         ['model3', 'model', 3],
-        ['model4', 'model', 4]
+        ['model4', 'model', 4],
+        // Landscape split-layout copies.
+        ['model1-l', 'car', 11],
+        ['model2-l', 'model', 2],
+        ['model3-l', 'model', 3],
+        ['model4-l', 'model', 4]
     ];
     modelCommands.forEach(([id, variable, value]) => {
         document.getElementById(id)?.addEventListener('click', () => {

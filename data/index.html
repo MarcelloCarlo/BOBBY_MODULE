@@ -153,6 +153,52 @@
                 </div>
             </div>
 
+            <!-- Landscape split controls.
+                 The same movement buttons, duplicated for the landscape gamepad
+                 layout: turning on the left thumb, drive on the right thumb,
+                 video in the middle. Hidden outside the landscape media query;
+                 the ids are unique per copy so both stay bound by motor.js. -->
+            <div class="col-12 landscape-split" id="landscape-controls" aria-hidden="true">
+                <div class="split-left">
+                    <div class="d-grid gap-2">
+                        <button type="button" class="btn btn-info" id="Contrarotate-l">⟲ Left (Q)</button>
+                        <button type="button" class="btn btn-info" id="clockwise-l">⟳ Right (E)</button>
+                    </div>
+                </div>
+
+                <div class="split-center">
+                    <img id="stream-l" src="" class="img-thumbnail rounded-3" alt="">
+                    <div class="stream-toolbar d-flex gap-2 mt-1">
+                        <button type="button" class="btn btn-outline-success flex-fill" id="toggle-stream-l">
+                            Feed
+                        </button>
+                        <button type="button" class="btn btn-outline-success flex-fill" id="get-still-l">Freeze</button>
+                        <button type="button" class="btn btn-outline-success flex-fill" id="close-stream-l">Stop</button>
+                    </div>
+                </div>
+
+                <div class="split-right">
+                    <div class="d-grid gap-2">
+                        <div class="d-flex gap-2">
+                            <button type="button" id="leftup-l" class="btn btn-success flex-fill">↖</button>
+                            <button type="button" id="forward-l" class="btn btn-success flex-fill">↑</button>
+                            <button type="button" id="rightup-l" class="btn btn-success flex-fill">↗</button>
+                        </div>
+                        <div class="d-flex gap-2">
+                            <button type="button" id="turnleft-l" class="btn btn-success flex-fill">←</button>
+                            <button type="button" id="backward-l" class="btn btn-success flex-fill">↓</button>
+                            <button type="button" id="rightdown-l" class="btn btn-success flex-fill">→</button>
+                        </div>
+                    </div>
+                    <div class="split-modes">
+                        <button type="button" id="model1-l" class="btn btn-primary flex-fill">Free</button>
+                        <button type="button" id="model2-l" class="btn btn-primary flex-fill">Obst</button>
+                        <button type="button" id="model3-l" class="btn btn-primary flex-fill">Follow</button>
+                        <button type="button" id="model4-l" class="btn btn-primary flex-fill">Line</button>
+                    </div>
+                </div>
+            </div>
+
             <div class="col-lg-6 col-sm-12">
                 <div class="col-12">
                     <label for="servo" class="form-label">Servo Position:</label>
