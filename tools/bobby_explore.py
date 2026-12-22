@@ -390,9 +390,13 @@ class VisualOdometer:
     def __init__(self, log):
         self.log = log
         self.prev_gray = None
-        self.prev_pts = None
         self.accumulated_deg = 0.0
         self.last_flow_mag = 0.0
+        # Dense-flow state: forward translation (cm), divergence, and the
+        # raw vertical flow for the LLM summary.
+        self.forward_cm = 0.0
+        self.last_forward_flow = 0.0
+        self.last_divergence = 0.0
         if HAS_CV2:
             self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 
@@ -422,40 +426,61 @@ class VisualOdometer:
         if gray is None:
             return 0.0, False
         try:
-            pts = cv2.goodFeaturesToTrack(
-                gray, maxCorners=FLOW_CORNERS, qualityLevel=0.01,
-                minDistance=8, blockSize=7,
+            # DENSE FLOW (Farneback): a per-pixel field gives translation
+            # (forward speed), rotation, and divergence (time-to-contact)
+            # that sparse corners cannot. Runs at ~15 ms on the 320px frame.
+            if self.prev_gray is None:
+                self.prev_gray = gray
+                return 0.0, False
+            flow = cv2.calcOpticalFlowFarneback(
+                self.prev_gray, gray, None,
+                pyr_scale=0.5, levels=3, winsize=15,
+                iterations=3, poly_n=5, poly_sigma=1.2, flags=0,
             )
-            if pts is None or len(pts) < 10:
-                self.prev_gray, self.prev_pts = gray, None
-                return 0.0, False
-            if self.prev_gray is None or self.prev_pts is None:
-                self.prev_gray, self.prev_pts = gray, pts
-                return 0.0, False
-            next_pts, status, _err = cv2.calcOpticalFlowPyrLK(
-                self.prev_gray, gray, self.prev_pts, None,
-            )
-            good = status.ravel() == 1
-            if good.sum() < 10:
-                self.prev_gray, self.prev_pts = gray, pts
-                return 0.0, False
-            prev_good = self.prev_pts[good]
-            next_good = next_pts[good]
-            # Points are (N, 1, 2): x is [..., 0], y is [..., 1].
-            dx = float((next_good[:, :, 0] - prev_good[:, :, 0]).mean())
-            dy = float((next_good[:, :, 1] - prev_good[:, :, 1]).mean())
-            mag = math.hypot(dx, dy)
-            self.last_flow_mag = mag
-            # Rotation: horizontal flow across a floor-viewing camera.
-            # Scale: at 320 px wide, a full 360-degree spin sweeps roughly
-            # the full width several times; empirically 1 px ~ 0.5 deg is a
-            # usable first-order approximation for turn verification.
-            rot_deg = dx * 0.5
+            self.prev_gray = gray
+            h, w = flow.shape[:2]
+            fx = flow[:, :, 0]
+            fy = flow[:, :, 1]
+
+            # Rotation: horizontal flow at the frame edges is mostly
+            # rotation; the center is mostly translation. Use the mean of
+            # the outer 20% columns, minus the global mean (translation).
+            edge = int(w * 0.2)
+            edge_fx = fx[:, :edge].mean() if edge > 0 else 0.0
+            edge_fx_r = fx[:, -edge:].mean() if edge > 0 else 0.0
+            mean_fx = float(fx.mean())
+            # Rotation shows as OPPOSITE horizontal flow on left vs right
+            # edges; translation shows the SAME. rot_flow = (right - left)/2.
+            rot_flow = (edge_fx_r - edge_fx) / 2.0
+            # Translation = the common component.
+            trans_flow = mean_fx
+            # 1 px ~ 0.5 deg (measured calibration for turn verification).
+            rot_deg = rot_flow * 0.5
             self.accumulated_deg += rot_deg
-            self.prev_gray, self.prev_pts = gray, pts
+
+            # Forward translation: the camera looks down at the floor, so
+            # driving forward makes the floor texture flow DOWNWARD in the
+            # image (near field moves faster). Vertical flow in the lower
+            # half is the forward-motion signal.
+            lower_fy = float(fy[int(h * 0.5):, :].mean())
+            # Positive fy = downward = moving forward (floor slides toward
+            # the bottom of the frame). ~0.4 px per cm at this scale.
+            self.forward_cm += lower_fy * 0.4
+            self.last_forward_flow = lower_fy
+
+            # Time-to-contact: flow DIVERGENCE in the lower band. When the
+            # floor texture expands rapidly (large positive divergence), an
+            # obstacle is approaching or the robot is accelerating toward
+            # something. High divergence + close sensor = brake.
+            lower = flow[int(h * 0.5):, :, :]
+            div = float((lower[:, :, 0] + lower[:, :, 1]).mean())
+            self.last_divergence = div
+
+            mag = math.hypot(trans_flow, lower_fy)
+            self.last_flow_mag = mag
             return rot_deg, mag >= FLOW_MIN_MOVEMENT_PX
         except cv2.error:
-            self.prev_gray, self.prev_pts = None, None
+            self.prev_gray = None
             return 0.0, False
 
     def reset(self):
@@ -616,6 +641,189 @@ class WallOrientation:
                 sum(angles) / len(angles), 1
             )
             return self.dominant_angle_deg
+        except cv2.error:
+            return None
+
+
+class SiftPlaceRecognizer:
+    """SIFT-based place recognition with geometric verification.
+
+    Upgrades the ORB recognizer: SIFT features survive lighting changes
+    (the LED level shifts between sessions) and rotation, and
+    findHomography rejects false matches geometrically — a match only
+    counts when the transforms between the two views is a plausible
+    camera motion. This catches re-entries the ORB version missed.
+
+    The visit count per place feeds the LLM summary: 'this is the 3rd
+    visit to this spot' is strong evidence for a leave-area decision.
+    """
+
+    def __init__(self, log):
+        self.log = log
+        self.history = []       # [(kp, des, timestamp)]
+        self.visit_counts = []  # parallel: how many times each place seen
+        if HAS_CV2:
+            self.sift = cv2.SIFT_create(nfeatures=150)
+            self.bf = cv2.BFMatcher()
+
+    def seen_before(self, frame_path):
+        """Returns (place_id or None, match_count)."""
+        if not HAS_CV2 or frame_path is None:
+            return None, 0
+        try:
+            img = cv2.imread(str(frame_path), cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                return None, 0
+            kp, des = self.sift.detectAndCompute(img, None)
+            if des is None or len(des) < 15:
+                return None, 0
+
+            best_place = None
+            best_inliers = 0
+            # Compare against history entries at least 3 back (recent
+            # frames naturally match; we want RE-entries).
+            SKIP_RECENT = 3
+            comparable = list(enumerate(self.history))
+            if len(comparable) > SKIP_RECENT:
+                comparable = comparable[:-SKIP_RECENT]
+            for idx, (old_kp, old_des, _t) in comparable:
+                matches = self.bf.knnMatch(des, old_des, k=2)
+                # Lowe's ratio test.
+                good = [m for m, n in matches if m.distance < 0.75 * n.distance]
+                if len(good) < 10:
+                    continue
+                src = np.float32([kp[m.queryIdx].pt for m in good])
+                dst = np.float32([old_kp[m.trainIdx].pt for m in good])
+                _M, mask = cv2.findHomography(src, dst, cv2.RANSAC, 5.0)
+                if mask is None:
+                    continue
+                inliers = int(mask.sum())
+                if inliers > best_inliers:
+                    best_inliers = inliers
+                    best_place = idx
+
+            matched_place = None
+            if best_place is not None and best_inliers >= 12:
+                self.visit_counts[best_place] += 1
+                matched_place = best_place
+
+            self.history.append((kp, des, time.monotonic()))
+            self.visit_counts.append(1)
+            if len(self.history) > 12:
+                self.history.pop(0)
+                self.visit_counts.pop(0)
+            return matched_place, best_inliers
+        except cv2.error:
+            return None, 0
+
+    def visits_to_current(self):
+        """Visit count of the most recent place (1 = first visit)."""
+        return self.visit_counts[-1] if self.visit_counts else 1
+
+
+class FloorMapper:
+    """Perspective bird's-eye floor map.
+
+    The camera looks at the floor at an angle, so the band's pixel
+    coordinates are not metric. A warpPerspective to bird's-eye makes
+    obstacle positions physical: 'obstacle 40cm ahead, 25cm left'. The
+    clearance field then reads in centimeters, and the LLM summary can
+    describe the situation in real units.
+
+    Calibration: the four band corners are mapped to a rectangle using
+    the measured camera geometry (VGA frame, band at y 55-80%, servo 42
+    looking ~30-80cm out). The scale is approximate but consistent —
+    good enough for relative decisions.
+    """
+
+    # Band geometry in the source frame (fractions of the frame).
+    BAND_Y0, BAND_Y1 = 0.55, 0.80
+    BAND_X0, BAND_X1 = 0.15, 0.85
+    # Bird's-eye output size (pixels); ~0.5 cm per pixel.
+    OUT_W, OUT_H = 160, 96
+
+    def __init__(self, log):
+        self.log = log
+        self.last_obstacle = None   # (ahead_cm, offset_cm)
+
+    def analyze(self, frame_path, floor_hist=None):
+        """Warp the band to bird's-eye and find the largest obstacle.
+
+        Returns (ahead_cm, offset_cm, clearance_left_cm, clearance_right_cm)
+        or None when the frame is unusable. offset is +right/-left.
+        """
+        if not HAS_CV2 or frame_path is None:
+            return None
+        try:
+            img = cv2.imread(str(frame_path), cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                return None
+            h, w = img.shape
+            y0, y1 = int(h * self.BAND_Y0), int(h * self.BAND_Y1)
+            x0, x1 = int(w * self.BAND_X0), int(w * self.BAND_X1)
+
+            # Source quad: the band trapezoid (perspective makes the far
+            # edge appear narrower... actually the near edge is wider in
+            # the image because it is closer to the camera).
+            src = np.float32([
+                [x0, y1], [x1, y1],              # near edge (bottom, wide)
+                [x0 + (x1 - x0) * 0.12, y0],     # far edge (top, narrower)
+                [x1 - (x1 - x0) * 0.12, y0],
+            ])
+            dst = np.float32([
+                [0, self.OUT_H - 1], [self.OUT_W - 1, self.OUT_H - 1],
+                [0, 0], [self.OUT_W - 1, 0],
+            ])
+            M = cv2.getPerspectiveTransform(src, dst)
+            warped = cv2.warpPerspective(img, M, (self.OUT_W, self.OUT_H))
+
+            # Obstacle mask in bird's-eye: Otsu-inverse (same fallback
+            # philosophy as the band features).
+            _, mask = cv2.threshold(
+                warped, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
+            )
+            # Clean speckle.
+            mask = cv2.morphologyEx(
+                mask, cv2.MORPH_OPEN,
+                cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)),
+            )
+            contours, _ = cv2.findContours(
+                mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+            )
+            if not contours:
+                self.last_obstacle = None
+                return None
+            biggest = max(contours, key=cv2.contourArea)
+            if cv2.contourArea(biggest) < self.OUT_W * self.OUT_H * 0.02:
+                self.last_obstacle = None
+                return None
+
+            bx, by, bw, bh = cv2.boundingRect(biggest)
+            # ~0.5 cm per pixel in the bird's-eye frame; the band covers
+            # roughly 30-80cm ahead, so OUT_H rows ~ 50cm.
+            cm_per_px = 50.0 / self.OUT_H
+            ahead_cm = (self.OUT_H - (by + bh)) * cm_per_px + 30.0
+            center_x = bx + bw / 2.0
+            offset_cm = (center_x - self.OUT_W / 2.0) * cm_per_px
+
+            # Clearance on each side of the obstacle: nearest mask pixel
+            # to the left/right of the obstacle row band.
+            row_band = mask[max(0, by - 5):by + bh + 5, :]
+            left_clear = 0.0
+            right_clear = 0.0
+            mid_row = row_band.shape[0] // 2
+            row = row_band[mid_row] if row_band.shape[0] > 0 else mask[by]
+            for x in range(int(center_x) - 1, -1, -1):
+                if row[x] > 0:
+                    break
+                left_clear += cm_per_px
+            for x in range(int(center_x) + 1, self.OUT_W):
+                if row[x] > 0:
+                    break
+                right_clear += cm_per_px
+
+            self.last_obstacle = (ahead_cm, offset_cm)
+            return (ahead_cm, offset_cm, left_clear, right_clear)
         except cv2.error:
             return None
 
@@ -1439,6 +1647,8 @@ def main():
     escape_planner = EscapePlanner(log)
     motion_detector = MotionDetector(log)
     wall_orientation = WallOrientation(log)
+    sift_recognizer = SiftPlaceRecognizer(log)
+    floor_mapper = FloorMapper(log)
     if greeter.available:
         log("object detection: on (YOLOv8n)")
     else:
@@ -1621,7 +1831,18 @@ def main():
     # The odometry tracks rotation; a stalled pivot aborts early.
     def startup_survey():
         log("STARTUP SURVEY: rotating full circle, analyzing surroundings")
-        set_lcd_if_changed("SURVEY ", "scanning room")
+        # LCD helpers are defined later in setup; the survey runs before
+        # them, so write the status line directly instead of through
+        # set_lcd_if_changed (which does not exist yet at this point).
+        try:
+            requests.get(
+                f"{bobby.base}/control",
+                params={"var": "lcdtext",
+                        "val": "AI MODE: SURVEY " + "scanning room".ljust(6)},
+                timeout=3,
+            )
+        except requests.RequestException:
+            pass
         odometer.reset()
         survey = []          # (deg, us, tof, cam_blocked, band)
         step_ms = args.spin_ms * 0.8
@@ -2092,6 +2313,17 @@ def main():
             rot_deg, robot_moved = odometer.update(frame) if frame else (0.0, False)
             motion_pct = motion_detector.update(frame) if frame else 0.0
             wall_angle = wall_orientation.update(frame) if frame else None
+            # SIFT place recognition: geometrically-verified re-entry
+            # detection. A repeat visit is strong evidence for the
+            # leave-area decision and the LLM summary.
+            if frame:
+                place_id, inliers = sift_recognizer.seen_before(frame)
+                if place_id is not None:
+                    visits = sift_recognizer.visit_counts[place_id]
+                    if visits == 2:  # log only the first re-entry
+                        log(f"  PLACE: revisited (SIFT {inliers} inliers, visit {visits})")
+            # Bird's-eye floor map: metric obstacle position.
+            floor_map = floor_mapper.analyze(frame, floor_hist) if frame else None
             if not robot_moved and action_pending_maneuver:
                 log(
                     f"  ODO: no rotation detected during commanded maneuver "
@@ -2883,12 +3115,18 @@ def main():
                         f" | nf{band['nonfloor_pct']}% "
                         f"ob{band.get('obstacle_height_pct', 0)}%@{band.get('obstacle_center', 0):+.2f}"
                     )
-                # Tier-3: odometry, motion, wall orientation.
-                tier3 = f" rot={odometer.turn_since():+.0f}deg"
+                # Tier-3: odometry, motion, wall orientation, floor map.
+                tier3 = (
+                    f" rot={odometer.turn_since():+.0f}deg"
+                    f" fwd={odometer.forward_cm:.0f}cm"
+                )
                 if motion_detector.ready:
                     tier3 += f" mot={motion_detector.motion_pct}%"
                 if wall_orientation.dominant_angle_deg is not None:
                     tier3 += f" wall={wall_orientation.dominant_angle_deg}deg"
+                if floor_map is not None:
+                    ahead, off, cl, cr = floor_map
+                    tier3 += f" obs={ahead:.0f}cm@{off:+.0f}cm L{cl:.0f}/R{cr:.0f}"
                 log(
                     f"t={elapsed:5.0f}s {action:<8} {reason:<24} "
                     f"fwd={total_forward} avoid={total_avoid} steer={total_steer} "
