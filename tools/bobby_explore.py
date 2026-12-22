@@ -1795,9 +1795,14 @@ def main():
         if not rear_safe(side_left, side_right, front_cm):
             log("  rear unsafe (flank intruded, front clear); skipping reverse")
             return False
+        # Reverse gently: the rear is unobserved (no rear sensor), so a fast
+        # reverse is the riskiest move the robot makes. Cap at 150 even when
+        # the unstuck maneuver boosted the general speed to 180.
+        send("speed", min(args.speed, 150))
         send("car", 5)
         time.sleep(ms / 1000.0)
         send("car", 3)
+        send("speed", args.speed)
         time.sleep(0.2)
         return True
 
@@ -2441,9 +2446,14 @@ def main():
                     # (orbit-triggered case), reversing is blind into the
                     # shadowed flanks — turn in place instead.
                     if front_cm < 0 or front_cm < args.ultrasonic_floor_cm:
+                        # Reverse gently (capped at 150): the rear is
+                        # unobserved, and the escape reverse is the longest
+                        # one the robot makes (up to 3.9 s).
+                        send("speed", min(args.speed, 150))
                         send("car", 5)
                         time.sleep(reverse_ms / 1000.0)
                         send("car", 3)
+                        send("speed", args.speed)
                         time.sleep(0.3)
 
                     # TURN SEARCH: try successive turn amounts in ONE
