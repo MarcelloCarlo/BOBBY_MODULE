@@ -2151,10 +2151,20 @@ def main():
         # Reverse gently: the rear is unobserved (no rear sensor), so a fast
         # reverse is the riskiest move the robot makes. Cap at 150 even when
         # the unstuck maneuver boosted the general speed to 180.
+        # PULSED: rather than one long reverse (which builds momentum and
+        # bumps whatever is behind), reverse in short pulses with a stop
+        # between each - the robot creeps back and can be interrupted.
+        # Measured: at speed 150 a 300ms pulse moves ~4cm.
         send("speed", min(args.speed, 150))
-        send("car", 5)
-        time.sleep(ms / 1000.0)
-        send("car", 3)
+        remaining = ms
+        while remaining > 0:
+            pulse = min(300, remaining)
+            send("car", 5)
+            time.sleep(pulse / 1000.0)
+            send("car", 3)
+            remaining -= pulse
+            if remaining > 0:
+                time.sleep(0.15)   # full stop between pulses
         send("speed", args.speed)
         time.sleep(0.2)
         return True
@@ -2930,13 +2940,22 @@ def main():
                     # (orbit-triggered case), reversing is blind into the
                     # shadowed flanks — turn in place instead.
                     if front_cm < 0 or front_cm < args.ultrasonic_floor_cm:
-                        # Reverse gently (capped at 150): the rear is
-                        # unobserved, and the escape reverse is the longest
-                        # one the robot makes (up to 3.9 s).
+                        # Reverse gently (capped at 150) and PULSED: the rear
+                        # is unobserved, and the escape reverse is the longest
+                        # one the robot makes (up to 3.9 s). Short pulses with
+                        # stops between them keep the momentum low so the
+                        # robot creeps back instead of bumping whatever is
+                        # behind it.
                         send("speed", min(args.speed, 150))
-                        send("car", 5)
-                        time.sleep(reverse_ms / 1000.0)
-                        send("car", 3)
+                        remaining = reverse_ms
+                        while remaining > 0:
+                            pulse = min(300, remaining)
+                            send("car", 5)
+                            time.sleep(pulse / 1000.0)
+                            send("car", 3)
+                            remaining -= pulse
+                            if remaining > 0:
+                                time.sleep(0.15)
                         send("speed", args.speed)
                         time.sleep(0.3)
 

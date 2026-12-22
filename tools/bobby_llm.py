@@ -376,9 +376,18 @@ def execute_plan(steps, ip):
         log(f"  LLM step: {action} {seconds}s"
             + (f" {step['direction']}" if step["direction"] else ""))
         if action == "reverse":
-            send("car", 5)
-            time.sleep(seconds)
-            send("car", 3)
+            # Pulsed: short bursts with stops between them keep the
+            # momentum low so the robot creeps back instead of bumping
+            # whatever is behind it (the rear is unobserved).
+            remaining = seconds
+            while remaining > 0:
+                pulse = min(0.3, remaining)
+                send("car", 5)
+                time.sleep(pulse)
+                send("car", 3)
+                remaining -= pulse
+                if remaining > 0:
+                    time.sleep(0.15)
         elif action == "turn":
             send("car", "2" if step["direction"] == "right" else "4")
             time.sleep(seconds)
