@@ -2711,28 +2711,49 @@ def main():
                 if us_valid:
                     last_move_us = us_median
 
-                # CRUISE MODE: when the front is WIDE open (well beyond the
-                # slow-approach range on both sensors, camera clear, no flank
-                # intrusion), drive CONTINUOUSLY in small verified increments
-                # instead of one stop-start burst. Each increment re-checks
-                # the sensors; any reading inside the avoid threshold stops
-                # the cruise immediately. This lets the robot traverse long
-                # open distances at full efficiency while keeping the same
-                # collision safety as burst mode.
-                cruise_ok = (
+                # CRUISE MODE: drive CONTINUOUSLY in small verified increments
+                # instead of one stop-start burst. Two tiers:
+                #
+                # OPEN cruise: front wide open (well beyond slow-approach on
+                #   both sensors, camera clear, no flank intrusion). 250ms
+                #   increments, up to 12 per cycle (~3m).
+                #
+                # TIGHT cruise: front merely CLEAR (beyond the avoid
+                #   threshold) with at most ONE flank shadowed — the
+                #   cluttered-room case. The robot creeps through narrow
+                #   gaps continuously instead of stop-starting every burst:
+                #   150ms increments, stop threshold raised to
+                #   slow-approach range (stops earlier), max 6 increments,
+                #   and a mid-cruise camera frame re-checks the band so a
+                #   camera-only obstacle still stops it.
+                #
+                # Both tiers stop the instant a sensor reading crosses the
+                # threshold, and a lost /status stops the cruise (never
+                # drive blind).
+                open_cruise = (
                     action == "forward"
                     and front_cm >= args.slow_approach_cm * 1.2
                     and not side_left
                     and not side_right
                     and not cam_blocked
                 )
-                if cruise_ok:
+                tight_cruise = (
+                    action == "forward"
+                    and not open_cruise
+                    and front_cm >= args.ultrasonic_floor_cm
+                    and (not side_left or not side_right)   # at most one flank
+                )
+                if open_cruise or tight_cruise:
+                    if open_cruise:
+                        inc_s, max_steps, stop_at = 0.25, 12, args.ultrasonic_floor_cm
+                    else:
+                        inc_s, max_steps, stop_at = 0.15, 6, args.slow_approach_cm
                     cruise_steps = 0
-                    while cruise_steps < 12:   # up to ~12 increments per cycle
+                    while cruise_steps < max_steps:
                         send("car", 1)
-                        time.sleep(0.25)
+                        time.sleep(inc_s)
                         # Mid-cruise sensor check: stop the instant anything
-                        # comes inside the avoid threshold.
+                        # comes inside the tier's stop threshold.
                         chk = bobby.get_status()
                         if chk is None:
                             break   # lost the robot: stop cruising
@@ -2742,20 +2763,47 @@ def main():
                         c_tof_age = age_ms(chk.get("tofAgeMs"))
                         c_us_ok = 0 <= c_us < 255 and 0 <= c_us_age < 1500
                         c_tof_ok = 0 <= c_tof < 255 and 0 <= c_tof_age < 1000
-                        if (c_us_ok and c_us < args.ultrasonic_floor_cm) or (
-                            c_tof_ok and c_tof < args.ultrasonic_floor_cm
+                        if (c_us_ok and c_us < stop_at) or (
+                            c_tof_ok and c_tof < stop_at
                         ):
                             send("car", 3)
-                            log(f"  CRUISE: stopped at us={c_us} tof={c_tof}")
+                            log(
+                                f"  CRUISE {'tight' if tight_cruise else 'open'}: "
+                                f"stopped at us={c_us} tof={c_tof}"
+                            )
                             break
-                        if cruise_steps == 5:
+                        # Tight cruise: mid-cruise camera re-check every 3rd
+                        # increment. The distance sensors can miss absorbing
+                        # obstacles; the band vote catches them.
+                        if tight_cruise and cruise_steps % 3 == 2:
+                            cf = grab("cruise")
+                            if cf:
+                                cb = measure_floor_band(cf, floor_hist)
+                                cf.unlink(missing_ok=True)
+                                if cb:
+                                    sep = model.separation()
+                                    c_blk = (
+                                        model.blocked(cb)
+                                        if sep is None or sep >= MIN_SEPARATION
+                                        else False
+                                    )
+                                    if c_blk:
+                                        send("car", 3)
+                                        log("  CRUISE tight: camera veto, stopped")
+                                        break
+                        if cruise_steps == 5 and open_cruise:
                             log("  CRUISE: open corridor, driving through")
+                        if cruise_steps == 2 and tight_cruise:
+                            log("  CRUISE tight: creeping through gap")
                         cruise_steps += 1
                     send("car", 3)
                     time.sleep(0.2)
                     total_forward += 1
-                    if cruise_steps >= 12:
-                        log(f"  CRUISE: traversed {cruise_steps} increments")
+                    if cruise_steps >= max_steps:
+                        log(
+                            f"  CRUISE {'tight' if tight_cruise else 'open'}: "
+                            f"traversed {cruise_steps} increments"
+                        )
                     last_forward_escape_reset = total_corner_escapes
                     if action == "forward":
                         last_leave_area_reset = total_corner_escapes
