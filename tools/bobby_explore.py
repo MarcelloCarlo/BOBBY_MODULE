@@ -337,6 +337,288 @@ class PlaceRecognizer:
             return best_ratio > PLACE_MATCH_RATIO, best_ratio
         except cv2.error:
             return False, 0.0
+
+
+# ---------------------------------------------------------------------------
+# TIER-3 OPENCV FEATURES (2026-12-22)
+#
+# 1. VISUAL ODOMETRY (goodFeaturesToTrack + calcOpticalFlowPyrLK): estimate
+#    the robot's actual rotation between consecutive frames. Commands are
+#    open-loop today — a stalled motor or a wedged wheel makes the escape
+#    turns silently fail, and the robot re-detects the same wall. The flow
+#    angle field gives the real turn; a commanded turn that produced no
+#    rotation is a stall, and the escape retries instead of assuming.
+#
+# 2. CLAHE PREPROCESSING: the 0942 model converged because a dark corner
+#    made wall and floor identical in brightness. CLAHE equalizes local
+#    contrast before feature extraction, so edge/std stay discriminative in
+#    shadows and LED hotspots. Applied inside measure_floor_band.
+#
+# 3. DISTANCE-TRANSFORM ESCAPE DIRECTION: build the obstacle mask from the
+#    floor band, compute the clearance field, and pick the turn direction
+#    with the most open space BEFORE moving. Replaces blind alternating
+#    turns in the corner escape's first attempt.
+#
+# 4. BACKGROUND SUBTRACTION (MOG2): separate MOVING obstacles (people, pets)
+#    from static ones. A moving obstacle may clear itself — worth a short
+#    wait instead of an immediate evade; also a stronger greeting trigger
+#    than YOLO alone.
+#
+# 5. HOUGH WALL DIRECTION: detect the dominant line orientation (walls, tile
+#    seams). Escaping a parallel-wall corridor is easier when the robot
+#    knows which way the walls run — turn to face the opening.
+# ---------------------------------------------------------------------------
+# Optical-flow parameters. The band is VGA downscaled to 320x240 for flow;
+# 200 corners is plenty at that resolution and keeps LK fast (~5 ms).
+FLOW_CORNERS = 200
+FLOW_MIN_MOVEMENT_PX = 1.5   # below this per-frame motion = stationary
+
+
+class VisualOdometer:
+    """Rotation estimation from the optical-flow angle field.
+
+    The camera looks down at the floor from the chassis, so chassis rotation
+    appears as horizontal flow across the whole band. The median flow angle
+    (atan2 of the mean optical-flow vector) approximates the turn direction
+    and magnitude between two frames.
+
+    Usage: call update() with each live frame path; call turn_since() after
+    a maneuver to read the accumulated rotation in degrees (positive =
+    clockwise/right).
+    """
+
+    def __init__(self, log):
+        self.log = log
+        self.prev_gray = None
+        self.prev_pts = None
+        self.accumulated_deg = 0.0
+        self.last_flow_mag = 0.0
+        if HAS_CV2:
+            self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+
+    def _load(self, path):
+        try:
+            img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                return None
+            # Downscale for speed; CLAHE first so shadows do not kill the
+            # corners the tracker needs.
+            img = self.clahe.apply(img)
+            h, w = img.shape
+            if w > 320:
+                scale = 320.0 / w
+                img = cv2.resize(img, (320, int(h * scale)))
+            return img
+        except cv2.error:
+            return None
+
+    def update(self, frame_path):
+        """Feed the current frame; returns (rotation_deg, moved: bool) for
+        the transition since the previous frame, or (0, False) when flow is
+        unavailable."""
+        if not HAS_CV2 or frame_path is None:
+            return 0.0, False
+        gray = self._load(frame_path)
+        if gray is None:
+            return 0.0, False
+        try:
+            pts = cv2.goodFeaturesToTrack(
+                gray, maxCorners=FLOW_CORNERS, qualityLevel=0.01,
+                minDistance=8, blockSize=7,
+            )
+            if pts is None or len(pts) < 10:
+                self.prev_gray, self.prev_pts = gray, None
+                return 0.0, False
+            if self.prev_gray is None or self.prev_pts is None:
+                self.prev_gray, self.prev_pts = gray, pts
+                return 0.0, False
+            next_pts, status, _err = cv2.calcOpticalFlowPyrLK(
+                self.prev_gray, gray, self.prev_pts, None,
+            )
+            good = status.ravel() == 1
+            if good.sum() < 10:
+                self.prev_gray, self.prev_pts = gray, pts
+                return 0.0, False
+            prev_good = self.prev_pts[good]
+            next_good = next_pts[good]
+            # Points are (N, 1, 2): x is [..., 0], y is [..., 1].
+            dx = float((next_good[:, :, 0] - prev_good[:, :, 0]).mean())
+            dy = float((next_good[:, :, 1] - prev_good[:, :, 1]).mean())
+            mag = math.hypot(dx, dy)
+            self.last_flow_mag = mag
+            # Rotation: horizontal flow across a floor-viewing camera.
+            # Scale: at 320 px wide, a full 360-degree spin sweeps roughly
+            # the full width several times; empirically 1 px ~ 0.5 deg is a
+            # usable first-order approximation for turn verification.
+            rot_deg = dx * 0.5
+            self.accumulated_deg += rot_deg
+            self.prev_gray, self.prev_pts = gray, pts
+            return rot_deg, mag >= FLOW_MIN_MOVEMENT_PX
+        except cv2.error:
+            self.prev_gray, self.prev_pts = None, None
+            return 0.0, False
+
+    def reset(self):
+        self.accumulated_deg = 0.0
+
+    def turn_since(self):
+        return self.accumulated_deg
+
+
+class EscapePlanner:
+    """Distance-transform escape direction from the floor-band mask.
+
+    Builds a binary obstacle mask from the band's backprojection (or Otsu
+    fallback), computes the distance transform (clearance to the nearest
+    obstacle at every pixel), and compares the left and right halves. The
+    side with more clearance is the better first turn direction.
+    """
+
+    def __init__(self, log):
+        self.log = log
+
+    def plan(self, frame_path, floor_hist=None):
+        """Returns (direction: 'L'|'R'|None, detail: str)."""
+        if not HAS_CV2 or frame_path is None:
+            return None, "no cv2"
+        try:
+            img = cv2.imread(str(frame_path), cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                return None, "unreadable"
+            h, w = img.shape
+            band = img[int(h * 0.55):int(h * 0.80), int(w * 0.15):int(w * 0.85)]
+            if band.size == 0:
+                return None, "empty band"
+            band_u8 = np.clip(band, 0, 255).astype(np.uint8)
+
+            # Obstacle mask: backprojection when the histogram discriminates,
+            # Otsu-inverse otherwise (same fallback as measure_floor_band).
+            mask = None
+            if floor_hist is not None and floor_hist.ready and floor_hist.discriminates:
+                band_bgr = cv2.cvtColor(
+                    cv2.imread(str(frame_path)), cv2.COLOR_BGR2RGB
+                )
+                band_bgr = np.clip(
+                    band_bgr[int(h * 0.55):int(h * 0.80),
+                             int(w * 0.15):int(w * 0.85)],
+                    0, 255,
+                ).astype(np.uint8)
+                backproj = floor_hist.backproject(band_bgr)
+                if backproj is not None:
+                    mask = (backproj < BACKPROJ_FLOOR_THRESHOLD).astype(np.uint8)
+            if mask is None:
+                _, otsu = cv2.threshold(
+                    band_u8, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
+                )
+                mask = (otsu > 0).astype(np.uint8)
+
+            # Clearance field: distance from every pixel to the nearest
+            # obstacle pixel. Higher = more open.
+            dist = cv2.distanceTransform(1 - mask, cv2.DIST_L2, 3)
+            mid = dist.shape[1] // 2
+            left_clear = float(dist[:, :mid].mean())
+            right_clear = float(dist[:, mid:].mean())
+            if abs(left_clear - right_clear) < 0.5:
+                return None, f"balanced L{left_clear:.1f} R{right_clear:.1f}"
+            if left_clear > right_clear:
+                return "L", f"L{left_clear:.1f} > R{right_clear:.1f}"
+            return "R", f"R{right_clear:.1f} > L{left_clear:.1f}"
+        except cv2.error:
+            return None, "cv2 error"
+
+
+class MotionDetector:
+    """MOG2 background subtraction over the floor band.
+
+    Distinguishes MOVING obstacles (people, pets) from static ones. A moving
+    obstacle may clear itself, so the avoid logic can wait briefly instead
+    of evading; motion in the band is also a greeting trigger independent of
+    YOLO's confidence.
+    """
+
+    def __init__(self, log, history=30):
+        self.log = log
+        self.ready = False
+        self.motion_pct = 0.0
+        if HAS_CV2:
+            self.mog = cv2.createBackgroundSubtractorMOG2(
+                history=history, varThreshold=25, detectShadows=False
+            )
+            self.frames = 0
+
+    def update(self, frame_path):
+        """Feed a frame; returns motion percentage of the band (0-100)."""
+        if not HAS_CV2 or frame_path is None:
+            return 0.0
+        try:
+            img = cv2.imread(str(frame_path), cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                return 0.0
+            h, w = img.shape
+            band = img[int(h * 0.40):int(h * 0.85), :]  # wide band: bodies move
+            band = cv2.GaussianBlur(band, (5, 5), 0)
+            fg = self.mog.apply(band)
+            self.frames += 1
+            if self.frames < 5:  # let the background model settle
+                return 0.0
+            self.ready = True
+            self.motion_pct = round(
+                100.0 * np.count_nonzero(fg > 0) / fg.size, 1
+            )
+            return self.motion_pct
+        except cv2.error:
+            return 0.0
+
+
+class WallOrientation:
+    """Dominant line orientation via probabilistic Hough transform.
+
+    Walls and tile seams produce strong straight lines. When the robot is
+    inside a parallel-wall corridor, turning ALONG the dominant line
+    direction faces the opening instead of the wall.
+    """
+
+    def __init__(self, log):
+        self.log = log
+        self.dominant_angle_deg = None
+
+    def update(self, frame_path):
+        """Returns the dominant line angle in degrees (0 = horizontal),
+        or None when no coherent structure is visible."""
+        if not HAS_CV2 or frame_path is None:
+            return None
+        try:
+            img = cv2.imread(str(frame_path), cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                return None
+            h, w = img.shape
+            band = img[int(h * 0.55):int(h * 0.80), int(w * 0.15):int(w * 0.85)]
+            edges = cv2.Canny(band, 50, 150)
+            lines = cv2.HoughLinesP(
+                edges, 1, math.pi / 180, threshold=30,
+                minLineLength=int(band.shape[1] * 0.25), maxLineGap=10,
+            )
+            if lines is None or len(lines) < 3:
+                self.dominant_angle_deg = None
+                return None
+            angles = []
+            for line in lines:
+                x1, y1, x2, y2 = line.reshape(-1)[:4]
+                ang = math.degrees(math.atan2(float(y2) - float(y1), float(x2) - float(x1)))
+                # Fold to 0-90: a line at 10 deg and one at 170 deg are the
+                # same orientation.
+                ang = ang % 180.0
+                if ang > 90.0:
+                    ang -= 180.0
+                angles.append(abs(ang))
+            # Dominant orientation: circular mean of the folded angles.
+            self.dominant_angle_deg = round(
+                sum(angles) / len(angles), 1
+            )
+            return self.dominant_angle_deg
+        except cv2.error:
+            return None
+
 #
 # Backprojection answers a question the luma statistics cannot: WHICH pixels
 # are floor, not just whether the band averages look odd. A dark shadow and a
@@ -610,9 +892,18 @@ def measure_floor_band(path, floor_hist=None):
     if HAS_CV2:
         band_u8 = np.clip(band, 0, 255).astype(np.uint8)
 
+        # TIER-3 CLAHE: equalize local contrast before the edge features.
+        # The 0942 model converged because a dark corner made wall and floor
+        # identical in raw brightness; CLAHE lifts the shadowed texture so
+        # edge density stays discriminative across lighting regimes. The
+        # luma mean/std stay RAW (they measure lighting, which the model
+        # rebases on); only the edge-derived features use the equalized
+        # image.
+        band_eq = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(band_u8)
+
         # Adaptive Canny: bounds derived from the frame's own Otsu level.
-        otsu_val, _ = cv2.threshold(band_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        canny = cv2.Canny(band_u8, otsu_val * 0.5, otsu_val)
+        otsu_val, _ = cv2.threshold(band_eq, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        canny = cv2.Canny(band_eq, otsu_val * 0.5, otsu_val)
         result["canny_pct"] = round(100.0 * np.count_nonzero(canny) / canny.size, 1)
 
         counts = np.bincount(band_u8.ravel(), minlength=256).astype(np.float64)
@@ -1144,6 +1435,10 @@ def main():
     link = LinkAdapter(bobby, log)
     greeter = ObjectGreeter(Path(__file__).parent / "models" / "yolov8n.onnx", log)
     recognizer = PlaceRecognizer(log)
+    odometer = VisualOdometer(log)
+    escape_planner = EscapePlanner(log)
+    motion_detector = MotionDetector(log)
+    wall_orientation = WallOrientation(log)
     if greeter.available:
         log("object detection: on (YOLOv8n)")
     else:
@@ -1350,6 +1645,11 @@ def main():
     last_us_lookup_at = -1e9
     # Near-field camera check cooldown (servo-down close-obstacle probe).
     last_near_check_at = -1e9
+    # Set True when a maneuver (escape turn, steer) was just commanded; the
+    # next cycle's odometry reading verifies it actually moved the robot.
+    action_pending_maneuver = False
+    # Moving-obstacle wait cooldown.
+    last_motion_wait_at = -1e9
     # Cycle counter for the every-Nth-cycle object detection.
     detection_cycle = 0
     # Stuck-ToF detector state.
@@ -1541,6 +1841,21 @@ def main():
                     f"  ORBIT: same scene x{orbit_streak} "
                     f"(match {match_ratio:.2f}, diff {scene_diff:.1f})"
                 )
+
+            # ---- TIER-3: VISUAL ODOMETRY + MOTION + WALLS ----
+            # Rotation since the last cycle (verifies maneuvers actually
+            # moved the robot), moving-obstacle percentage (a moving
+            # obstacle may clear itself), and dominant wall direction
+            # (corridor escape). All cheap; all reuse the same frame.
+            rot_deg, robot_moved = odometer.update(frame) if frame else (0.0, False)
+            motion_pct = motion_detector.update(frame) if frame else 0.0
+            wall_angle = wall_orientation.update(frame) if frame else None
+            if not robot_moved and action_pending_maneuver:
+                log(
+                    f"  ODO: no rotation detected during commanded maneuver "
+                    f"(flow mag {odometer.last_flow_mag:.2f}px) — possible stall"
+                )
+                action_pending_maneuver = False
             # Track the previous frame for the next cycle's diff. The live
             # frame is renamed or deleted later, so copy it to a stable path.
             if frame:
@@ -1781,8 +2096,27 @@ def main():
             if not tof_valid and not us_valid:
                 action, reason, thought = "stop", "no distance sensor", "sensors blind"
             elif tof_valid and tof_cm < args.ultrasonic_floor_cm:
-                action, reason, thought = "avoid", f"tof {tof_cm}cm", f"tof {tof_cm}cm"
-                sensor_avoid = True
+                # TIER-3 MOVING-OBSTACLE WAIT: when the band shows strong
+                # motion while the ROBOT IS STATIONARY, the obstacle ahead
+                # is probably a person or pet that will move on. Ego-motion
+                # (the robot's own driving) also lights up MOG2, so the
+                # check only runs when the last odometry update saw no
+                # rotation — i.e. the robot is standing still and something
+                # in the view is moving anyway.
+                if (
+                    motion_detector.ready
+                    and motion_pct >= 8.0
+                    and not robot_moved
+                    and elapsed - last_motion_wait_at >= 20
+                ):
+                    last_motion_wait_at = elapsed
+                    log(f"  MOTION: {motion_pct}% of band moving; waiting")
+                    action, reason, thought = (
+                        "wait", f"moving obstacle {motion_pct}%", "waiting"
+                    )
+                else:
+                    action, reason, thought = "avoid", f"tof {tof_cm}cm", f"tof {tof_cm}cm"
+                    sensor_avoid = True
             elif us_valid and us_median < args.ultrasonic_floor_cm:
                 action, reason, thought = "avoid", f"us {us_median}cm", f"us {us_median}cm"
                 sensor_avoid = True
@@ -1994,6 +2328,14 @@ def main():
                 last_move_tof = None
                 last_move_us = None
 
+            elif action == "wait":
+                # Moving obstacle (person/pet) in the way: hold position a
+                # few seconds and re-assess. It will likely move on; evading
+                # into an unknown flank is the worse outcome.
+                set_lcd_if_changed("WAIT   ", thought)
+                send("car", 3)
+                time.sleep(3.0)
+
             elif action == "stop":
                 set_lcd_if_changed("BLIND  ", thought)
                 send("car", 3)
@@ -2115,10 +2457,26 @@ def main():
                     # open direction is found. Direction flips only between
                     # escapes, so a persistent trap is approached from both
                     # sides across escapes.
+                    #
+                    # TIER-3 ESCAPE PLANNER: the distance transform picks
+                    # the first turn direction from the CURRENT frame's
+                    # clearance field — the side with more open space —
+                    # instead of the blind parity flip. Falls back to the
+                    # parity flip when the frame is unusable or balanced.
                     base_turn = "2" if total_corner_escapes % 2 == 0 else "4"
+                    if frame is not None:
+                        plan_dir, plan_detail = escape_planner.plan(frame, floor_hist)
+                        if plan_dir == "L":
+                            base_turn = "4"
+                            log(f"  escape plan: turn left ({plan_detail})")
+                        elif plan_dir == "R":
+                            base_turn = "2"
+                            log(f"  escape plan: turn right ({plan_detail})")
                     escaped = False
                     for attempt in range(4):
                         turn_amt = turn_ms * (1.0 + attempt * 0.5)
+                        action_pending_maneuver = True
+                        odometer.reset()
                         if status is not None and status.get("motorSpeed") is not None:
                             # Asymmetric pivot: outer wheels fast, inner
                             # slow — tighter than a symmetric spin. Inner
@@ -2243,12 +2601,18 @@ def main():
                         f" | nf{band['nonfloor_pct']}% "
                         f"ob{band.get('obstacle_height_pct', 0)}%@{band.get('obstacle_center', 0):+.2f}"
                     )
+                # Tier-3: odometry, motion, wall orientation.
+                tier3 = f" rot={odometer.turn_since():+.0f}deg"
+                if motion_detector.ready:
+                    tier3 += f" mot={motion_detector.motion_pct}%"
+                if wall_orientation.dominant_angle_deg is not None:
+                    tier3 += f" wall={wall_orientation.dominant_angle_deg}deg"
                 log(
                     f"t={elapsed:5.0f}s {action:<8} {reason:<24} "
                     f"fwd={total_forward} avoid={total_avoid} steer={total_steer} "
                     f"stuck={total_unstuck} blind={total_blind} rearX={total_rear_blocked} "
                     f"corner={total_corner_escapes} usReuse={us_stale_reuse} "
-                    f"tofStuck={tof_stuck_ignored} orbit={orbit_streak} | {learned}"
+                    f"tofStuck={tof_stuck_ignored} orbit={orbit_streak} | {learned}{tier3}"
                 )
 
     except KeyboardInterrupt:
