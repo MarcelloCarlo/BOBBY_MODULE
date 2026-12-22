@@ -42,6 +42,10 @@ def main():
     p.add_argument("--min-rssi", type=int, default=-85)
     p.add_argument("--out-dir", default="")
     p.add_argument("--seed-model", default="")
+    # Passed through to the explorer's LLM strategy advisor.
+    p.add_argument("--llm-strategy", default="",
+                   help="Ollama model tag for continuous strategy advice")
+    p.add_argument("--strategy-interval-sec", type=float, default=20.0)
     args = p.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -180,6 +184,9 @@ def main():
             ]
             if args.seed_model:
                 cmd += ["--seed-model", args.seed_model]
+            if args.llm_strategy:
+                cmd += ["--llm-strategy", args.llm_strategy,
+                        "--strategy-interval-sec", str(args.strategy_interval_sec)]
 
             try:
                 result = subprocess.run(

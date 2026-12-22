@@ -2114,6 +2114,26 @@ def main():
         for line in desc_lines:
             log(line)
 
+        # INITIAL STRATEGY from the survey: the advisor's deterministic
+        # compute() sees the whole-circle picture (not just the current
+        # heading), and the LLM verifies it before the first move. The
+        # robot starts the run already in the right mode.
+        if advisor is not None and advisor.available:
+            open_count = len(open_headings)
+            total = len(survey)
+            best_cm_all = max(
+                (h[1] for h in open_headings), default=0
+            )
+            survey_summary = (
+                f"startup survey of {total} headings: "
+                f"{open_count} open, {len(blocked_headings)} blocked, "
+                f"best clearance {best_cm_all}cm"
+            )
+            survey_stats = f"forwards=0 avoids=0 escapes=0 revisits=1"
+            initial = advisor.maybe_advise(survey_summary, survey_stats)
+            advisor.apply(args)
+            log(f"  initial strategy: {initial}")
+
         # Return the best heading so the first forward can aim at it.
         if open_headings:
             best_rot, best_cm = max(open_headings, key=lambda h: h[1])
