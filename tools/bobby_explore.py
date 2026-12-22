@@ -458,6 +458,12 @@ MEAN_SCALE = 38.8
 CANNY_SCALE = 6.0
 BIMODAL_SCALE = 0.25
 
+# Minimum normalized centroid separation for a trustworthy camera veto.
+# Below this the clusters have converged and the nearest-centroid vote is
+# noise (measured 0942 session-2: converged model vetoed with 50 cm open
+# ahead and trapped the robot in a corner-orbit). ~1 sigma on one feature.
+MIN_SEPARATION = 1.0
+
 # Exponential moving average for cluster updates: newer samples matter more,
 # but a single odd frame does not thrash the model.
 ALPHA = 0.25
@@ -898,6 +904,30 @@ class Model:
                         )
             self.block_n += 1
 
+    def separation(self):
+        """Normalized distance between the two centroids, or None.
+
+        This is the classifier's INFORMATIVENESS. When the clusters are
+        close (relative to the feature scales), a nearest-centroid vote is
+        a coin flip: during the 0942 session-2 corner-orbit the robot spent
+        minutes in a dark corner where wall and floor genuinely look alike
+        (clear e25.8/s13.4/b30.2 vs block e23.8/s13.0/b28.8), the centroids
+        converged, and the resulting noise vetoes blocked the only escape
+        route while flank shadows refused every reverse.
+        """
+        if self.clear_edge is None or self.block_edge is None:
+            return None
+        d = ((self.clear_edge - self.block_edge) / EDGE_SCALE) ** 2
+        if self.clear_std is not None and self.block_std is not None:
+            d += ((self.clear_std - self.block_std) / STD_SCALE) ** 2
+        if self.clear_bright is not None and self.block_bright is not None:
+            d += ((self.clear_bright - self.block_bright) / MEAN_SCALE) ** 2
+        if self.clear_canny is not None and self.block_canny is not None:
+            d += ((self.clear_canny - self.block_canny) / CANNY_SCALE) ** 2
+        if self.clear_bimod is not None and self.block_bimod is not None:
+            d += ((self.clear_bimod - self.block_bimod) / BIMODAL_SCALE) ** 2
+        return math.sqrt(d)
+
     def blocked(self, band):
         """Nearest-centroid vote. Returns True when the band looks blocked.
 
@@ -1313,6 +1343,8 @@ def main():
     last_lcd_thought = ""
     # Ultrasonic-triggered look-up cooldown timestamp.
     last_us_lookup_at = -1e9
+    # Near-field camera check cooldown (servo-down close-obstacle probe).
+    last_near_check_at = -1e9
     # Cycle counter for the every-Nth-cycle object detection.
     detection_cycle = 0
     # Stuck-ToF detector state.
@@ -1394,6 +1426,45 @@ def main():
         send("servo", args.servo_center)
         time.sleep(0.4)
         return results
+
+    def near_field_blocked():
+        """Tilt the camera DOWN (servo 20-30) and check the 0-30 cm zone.
+
+        The standard band at servo 42 sees floor ~30-80 cm out, so an
+        obstacle at 7-20 cm sits BELOW the band and reads as clear while
+        the ToF/ultrasonic scream (measured 0942: tof 7 cm with the band
+        reporting clear). Tilting down brings the near field into view.
+
+        MEASURED (2026-12-22): at servo 15 the LED blows out the very-near
+        floor (mean 230), so the probe angles are 20 and 30 — readable
+        (mean 85-147) and covering the near zone. Returns (blocked, detail)
+        where blocked is True when BOTH probe angles vote blocked with a
+        trustworthy (well-separated) model; a single-angle block is
+        reported but not decisive, because a shadow can darken one angle.
+        """
+        sep = model.separation()
+        if sep is None or sep < MIN_SEPARATION:
+            return False, "model converged"  # camera vote is noise
+        blocked_angles = []
+        detail_parts = []
+        for a in (20, 30):
+            send("servo", a)
+            time.sleep(0.55)
+            f = grab(f"near{a}")
+            if f:
+                band = measure_floor_band(f, floor_hist)
+                if band:
+                    b = model.blocked(band)
+                    detail_parts.append(
+                        f"{a}:e{band['edge_pct']}/s{band['std']}/b{band['mean']}"
+                        f"{'X' if b else ''}"
+                    )
+                    if b:
+                        blocked_angles.append(a)
+                f.unlink(missing_ok=True)
+        send("servo", args.servo_center)
+        time.sleep(0.4)
+        return len(blocked_angles) >= 2, " ".join(detail_parts)
 
     def rear_safe(side_left, side_right, front_cm):
         """Allow a short reverse when the front is close (backing away from a
@@ -1599,6 +1670,16 @@ def main():
             if band:
                 cam_blocked = model.blocked(band)
                 cam_detail = f"e{band['edge_pct']}/s{band['std']}/n{band['near_far']}"
+                # CONFIDENCE GATE: when the clusters have converged the vote
+                # is noise, not evidence. Suppress the veto and let the
+                # distance sensors rule — a converged model cannot tell wall
+                # from floor, so its opinion carries no information. (0942
+                # session-2: converged centroids produced a veto that blocked
+                # the only escape route with 50 cm open ahead.)
+                sep = model.separation()
+                if cam_blocked and sep is not None and sep < MIN_SEPARATION:
+                    cam_blocked = False
+                    cam_detail += f" sep={sep:.2f}<min (converged, ignored)"
 
             # ---- SENSOR VALIDITY ----
             tof_valid = tof_cm >= 0 and 0 <= tof_age < 1000
@@ -1702,6 +1783,26 @@ def main():
                 # pet fur) swallow the ultrasonic echo and sit under the ToF's
                 # range gate; the camera is the only sensor that sees them.
                 action, reason, thought = "avoid", f"cam veto {cam_detail}", "cam blocked"
+            elif front_cm >= 0 and front_cm < args.slow_approach_cm:
+                # NEAR-FIELD CHECK: something is inside the slow-approach
+                # range but outside the avoid threshold — the band at servo
+                # 42 sees 30-80 cm out, so a close obstacle can hide below
+                # it. Tilt down and look before committing to a forward.
+                # Only when the model is trustworthy (well-separated); a
+                # converged model's vote is noise. Throttled: the check
+                # costs ~2.5 s (two servo moves + captures), so it runs at
+                # most once every 15 s, not on every cycle.
+                if elapsed - last_near_check_at >= 15:
+                    last_near_check_at = elapsed
+                    near_blk, near_detail = near_field_blocked()
+                    if near_blk:
+                        action, reason, thought = (
+                            "avoid", f"near field {near_detail}", "close obstacle"
+                        )
+                    else:
+                        action, reason, thought = "forward", f"near clear {front_cm}cm", "slow"
+                else:
+                    action, reason, thought = "forward", f"slow {front_cm}cm", "slow"
             elif tof_valid and tof_cm == 255 and us_cm == 255:
                 action, reason, thought = "probe", "both 255 + cam clear", "probing"
             elif not tof_valid and us_cm == 255:
@@ -2007,6 +2108,37 @@ def main():
                     if status is not None and status.get("motorSpeed") is not None:
                         send("motorgroup", "15,255")  # restore symmetric
                     time.sleep(0.4)
+                    # When the front was OPEN at escape time (the
+                    # orbit-triggered case), turning alone just orbits: the
+                    # robot returns to the same spot and re-detects the same
+                    # flanks (measured 0942 session-2: 6 escapes, same spot,
+                    # zero net progress). The sensors confirmed clearance
+                    # ahead, so DRIVE OUT of the trap after the turn — but
+                    # re-verify with a fresh sensor read first: front_cm was
+                    # measured BEFORE the reverse+turn, and the heading has
+                    # changed since. The near-field camera check catches the
+                    # 0-30 cm zone the distance sensors can miss at a glance.
+                    if not (front_cm >= 0 and front_cm < args.ultrasonic_floor_cm):
+                        post = bobby.get_status()
+                        post_us = int(post.get("ultrasonicCm", -1)) if post else -1
+                        post_tof = int(post.get("tofCm", -1)) if post else -1
+                        near_blk, near_detail = near_field_blocked()
+                        if (
+                            post_us >= 0 and post_us < args.ultrasonic_floor_cm
+                        ) or (
+                            post_tof >= 0 and post_tof < args.ultrasonic_floor_cm
+                        ):
+                            log(
+                                f"  escape drive-out vetoed: post-turn "
+                                f"us={post_us} tof={post_tof}"
+                            )
+                        elif near_blk:
+                            log(f"  escape drive-out vetoed: near field {near_detail}")
+                        else:
+                            send("car", 1)
+                            time.sleep(args.burst_ms / 1000.0)
+                            send("car", 3)
+                            time.sleep(0.2)
                     last_corner_escape_at = total_avoid
                     total_corner_escapes += 1
                 else:
