@@ -373,6 +373,12 @@ class PlaceRecognizer:
 FLOW_CORNERS = 200
 FLOW_MIN_MOVEMENT_PX = 1.5   # below this per-frame motion = stationary
 
+# Motor stall protection: consecutive commanded-but-not-moving cycles that
+# trigger a no-motor cooldown. The cooldown length gives the L293D time to
+# shed the stall heat; camera/servo analysis continues during it.
+MOTOR_STALL_LIMIT = 3
+MOTOR_COOLDOWN_SEC = 20.0
+
 
 class VisualOdometer:
     """Rotation estimation from the optical-flow angle field.
@@ -2194,6 +2200,10 @@ def main():
     # Set True when a maneuver (escape turn, steer) was just commanded; the
     # next cycle's odometry reading verifies it actually moved the robot.
     action_pending_maneuver = False
+    # Motor stall protection: consecutive stall count and cooldown expiry.
+    # A stalled chassis commanded repeatedly cooks the motor driver.
+    stall_streak_motor = 0
+    motor_cooldown_until = -1.0
     # Moving-obstacle wait cooldown.
     last_motion_wait_at = -1e9
     # Cycle counter for the every-Nth-cycle object detection.
@@ -2529,12 +2539,36 @@ def main():
                         log(f"  PLACE: revisited (SIFT {inliers} inliers, visit {visits})")
             # Bird's-eye floor map: metric obstacle position.
             floor_map = floor_mapper.analyze(frame, floor_hist) if frame else None
+            # ---- MOTOR STALL PROTECTION ----
+            # A stalled motor draws near-locked-rotor current through the
+            # driver with no movement to dissipate it; repeatedly
+            # commanding a stalled chassis heats the L293D toward damage
+            # (observed 2026-12-22: escape loops kept pulsing motors while
+            # wedged). The odometry's flow magnitude is the ground truth:
+            # if a maneuver was commanded and the view did NOT move, the
+            # motors are stalled. Three consecutive stalls trigger a
+            # COOLDOWN: no motor commands for a period — the robot stops,
+            # analyzes with the camera/servo only, and lets the driver
+            # cool. The cooldown clears early if the situation changes
+            # (front clearance improves or the scene changes).
             if not robot_moved and action_pending_maneuver:
+                stall_streak_motor += 1
                 log(
                     f"  ODO: no rotation detected during commanded maneuver "
-                    f"(flow mag {odometer.last_flow_mag:.2f}px) — possible stall"
+                    f"(flow mag {odometer.last_flow_mag:.2f}px) — possible stall "
+                    f"({stall_streak_motor}/3)"
                 )
                 action_pending_maneuver = False
+                if stall_streak_motor >= 3 and motor_cooldown_until <= elapsed:
+                    motor_cooldown_until = elapsed + MOTOR_COOLDOWN_SEC
+                    log(
+                        f"  MOTOR PROTECTION: {stall_streak_motor} stalls — "
+                        f"cooldown {MOTOR_COOLDOWN_SEC:.0f}s (no motor commands; "
+                        f"driver cooling)"
+                    )
+                    stall_streak_motor = 0
+            elif robot_moved:
+                stall_streak_motor = 0
 
             # ---- LLM STRATEGY ADVISOR ----
             # Every ~20s the local model sees the semantic scene summary
@@ -2807,10 +2841,25 @@ def main():
             # models rarely veto, so gating block learning on cam_blocked
             # would never re-learn blocks in the new lighting).
             sensor_avoid = False
+            # MOTOR COOLDOWN: the chassis is stalled and the driver is hot.
+            # No motor commands — analyze with the camera instead (servo
+            # sweep + frame analysis), and wait out the cooldown. The
+            # cooldown clears early if the front opens up (something moved
+            # away) or the scene changes (someone repositioned the robot).
+            if elapsed < motor_cooldown_until:
+                front_open = front_cm < 0 or front_cm >= args.ultrasonic_floor_cm * 1.5
+                if front_open and scene_diff >= LEARNING_DIFF_MIN:
+                    motor_cooldown_until = -1.0
+                    stall_streak_motor = 0
+                    log("  MOTOR PROTECTION: situation changed, cooldown lifted")
+                else:
+                    action, reason, thought = (
+                        "cooldown", "motor cooldown", "driver cooling"
+                    )
             # LLM strategy "wait": hold position entirely (person/pet in
             # the area per the advisor's judgment). Distance sensors still
             # guard against anything approaching.
-            if advisor is not None and advisor.strategy == "wait":
+            elif advisor is not None and advisor.strategy == "wait":
                 action, reason, thought = "wait", "LLM: wait", "holding"
             elif not tof_valid and not us_valid:
                 action, reason, thought = "stop", "no distance sensor", "sensors blind"
@@ -3160,6 +3209,25 @@ def main():
                 stuck_streak = 0
                 last_move_tof = None
                 last_move_us = None
+
+            elif action == "cooldown":
+                # Motor protection: the chassis is stalled and the driver
+                # needs to cool. NO motor commands — instead, analyze the
+                # surroundings with the camera (servo sweep, no chassis
+                # motion) so the time is productive, and wait out the
+                # cooldown. The decision ladder re-checks every cycle and
+                # lifts the cooldown early if the situation changes.
+                set_lcd_if_changed("COOL   ", thought)
+                send("car", 3)
+                sweep = servo_sweep()
+                blocked = [s for s in sweep if s["blocked"]]
+                if blocked:
+                    log(
+                        "  COOLDOWN sweep: "
+                        + " ".join(f"X{s['angle']}" for s in blocked)
+                        + " blocked"
+                    )
+                time.sleep(2.0)
 
             elif action == "wait":
                 # Moving obstacle (person/pet) in the way: hold position a
