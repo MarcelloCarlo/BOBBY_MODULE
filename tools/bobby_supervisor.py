@@ -44,6 +44,9 @@ from pathlib import Path
 
 import requests
 
+# Repo root (the folder containing tools/), for launching the LLM agent.
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
 # Window for the rolling counters (seconds).
 WINDOW_SEC = 300
 # Poll interval (seconds).
@@ -92,6 +95,12 @@ def main():
                    help="motor speed to re-apply after a reboot")
     p.add_argument("--servo", type=int, default=42,
                    help="servo angle to re-apply after a reboot")
+    p.add_argument("--llm", action="store_true",
+                   help="on trigger, hand off to the local LLM agent "
+                        "(tools/bobby_llm.py) instead of exiting. Requires "
+                        "Ollama running locally.")
+    p.add_argument("--llm-model", default="llama3.2:1b",
+                   help="Ollama model tag for the LLM agent")
     args = p.parse_args()
 
     run_dir = Path(args.run_dir)
@@ -195,6 +204,32 @@ def main():
 """)
 
         log(f"evidence written to {marker}")
+
+        if args.llm:
+            # Hand off to the local LLM agent: it reads the same evidence,
+            # asks the local model for an escape, executes it, verifies the
+            # result, and restarts the run. The supervisor exits here; the
+            # agent owns the robot from this point.
+            log(f"handing off to local LLM agent (model {args.llm_model})...")
+            agent = Path(__file__).resolve().parent / "bobby_llm.py"
+            try:
+                result = subprocess.run(
+                    [sys.executable, str(agent),
+                     "--run-dir", str(run_dir),
+                     "--ip", args.ip,
+                     "--model", args.llm_model,
+                     "--speed", str(args.speed)],
+                    cwd=str(REPO_ROOT),
+                    timeout=600,
+                )
+                if result.returncode == 0:
+                    log("LLM agent succeeded; run restarted by the agent")
+                else:
+                    log("LLM agent failed; robot left stopped for manual handling")
+            except subprocess.TimeoutExpired:
+                log("LLM agent timed out; robot left stopped for manual handling")
+            sys.exit(0)
+
         log("SUPERVISOR exiting — ping the AI to intervene")
         sys.exit(0)
 
