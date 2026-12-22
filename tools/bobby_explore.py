@@ -1610,6 +1610,136 @@ def main():
         "(natural LED imbalance)"
     )
 
+    # ---- STARTUP SURVEY ----
+    # Before the first move, rotate a full circle and analyze every
+    # direction: distance sensors + camera at each heading. This gives the
+    # run a situational map instead of discovering the room by collision:
+    #   - which headings are open (the first forward goes somewhere useful)
+    #   - which are blocked (seed the model's block cluster with REAL
+    #     obstacle samples from this scene, in this lighting)
+    #   - a written description of the surroundings in the log
+    # The odometry tracks rotation; a stalled pivot aborts early.
+    def startup_survey():
+        log("STARTUP SURVEY: rotating full circle, analyzing surroundings")
+        set_lcd_if_changed("SURVEY ", "scanning room")
+        odometer.reset()
+        survey = []          # (deg, us, tof, cam_blocked, band)
+        step_ms = args.spin_ms * 0.8
+        stall = 0
+        last_rot = 0.0
+
+        while odometer.turn_since() < 330.0 and stall < 3:
+            send("car", "2")
+            time.sleep(step_ms / 1000.0)
+            send("car", 3)
+            time.sleep(0.35)
+
+            st = bobby.get_status()
+            us = int(st.get("ultrasonicCm", -1)) if st else -1
+            tof = int(st.get("tofCm", -1)) if st else -1
+            f = grab("survey")
+            cam_blk = False
+            band_m = None
+            if f:
+                band_m = measure_floor_band(f, floor_hist)
+                if band_m:
+                    sep = model.separation()
+                    cam_blk = (
+                        model.blocked(band_m)
+                        if sep is None or sep >= MIN_SEPARATION
+                        else False
+                    )
+                f.unlink(missing_ok=True)
+
+            rot = odometer.turn_since()
+            survey.append((rot, us, tof, cam_blk, band_m))
+            if abs(rot - last_rot) < 2.0:
+                stall += 1
+            else:
+                stall = 0
+            last_rot = rot
+
+        if not survey:
+            log("  survey failed (no rotation); starting anyway")
+            return None
+
+        # Seed the model with the survey's findings: headings where a
+        # DISTANCE SENSOR says close (< floor) are ground-truth blocked
+        # samples in this scene's lighting — exactly what the block
+        # cluster needs at startup.
+        seeded = 0
+        for rot, us, tof, cam_blk, band_m in survey:
+            close = min(
+                x for x in (us, tof) if 0 <= x < 255
+            ) if any(0 <= x < 255 for x in (us, tof)) else 999
+            if close < args.ultrasonic_floor_cm and band_m:
+                model.update(
+                    "block",
+                    band_m["edge_pct"],
+                    band_m["std"],
+                    band_m["mean"],
+                    band_m.get("canny_pct"),
+                    band_m.get("bimodality"),
+                )
+                seeded += 1
+
+        # Describe the surroundings in the log: open vs blocked arcs.
+        def heading_name(deg):
+            dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+            return dirs[int(((deg % 360) + 22.5) // 45) % 8]
+
+        open_headings = []
+        blocked_headings = []
+        for rot, us, tof, cam_blk, band_m in survey:
+            best = max(
+                (x for x in (us, tof) if 0 <= x < 255), default=-1
+            )
+            if best >= args.ultrasonic_floor_cm and not cam_blk:
+                open_headings.append((rot, best))
+            elif 0 <= best < args.ultrasonic_floor_cm:
+                blocked_headings.append((rot, best))
+
+        desc_lines = []
+        if open_headings:
+            best_rot, best_cm = max(open_headings, key=lambda h: h[1])
+            desc_lines.append(
+                f"  open: {len(open_headings)}/{len(survey)} headings "
+                f"(best {heading_name(best_rot)} at {best_cm}cm)"
+            )
+        else:
+            desc_lines.append(f"  open: NONE of {len(survey)} headings!")
+        if blocked_headings:
+            worst_rot, worst_cm = min(blocked_headings, key=lambda h: h[1])
+            desc_lines.append(
+                f"  blocked: {len(blocked_headings)} headings "
+                f"(closest {heading_name(worst_rot)} at {worst_cm}cm)"
+            )
+        desc_lines.append(f"  model seeded with {seeded} obstacle samples")
+        for line in desc_lines:
+            log(line)
+
+        # Return the best heading so the first forward can aim at it.
+        if open_headings:
+            best_rot, best_cm = max(open_headings, key=lambda h: h[1])
+            log(f"  first target: {heading_name(best_rot)} ({best_cm}cm clear)")
+            return best_rot
+        return None
+
+    survey_target_deg = startup_survey()
+
+    # If the survey found a best heading, turn to it before the first move
+    # so the robot starts driving somewhere useful instead of whatever
+    # direction it happened to be facing.
+    if survey_target_deg is not None and survey_target_deg > 30:
+        # ~0.2 deg per ms of spin at speed 150
+        turn_ms = min(survey_target_deg, 360 - survey_target_deg) / 0.2
+        direction = "2" if survey_target_deg <= 180 else "4"
+        log(f"  turning to survey target ({survey_target_deg:.0f}deg)")
+        send("car", direction)
+        time.sleep(turn_ms / 1000.0)
+        send("car", 3)
+        time.sleep(0.4)
+
     # ---- main loop state ----
     limit_sec = args.duration_min * 60
     start_time = time.monotonic()
