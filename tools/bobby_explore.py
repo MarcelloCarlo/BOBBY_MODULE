@@ -2560,8 +2560,8 @@ def main():
                         + (" (person/pet)" if motion_pct >= 8 else " (static)")
                     )
                 scene_bits.append(
-                    f"front sensors us={us_cm if status else '?'}cm "
-                    f"tof={tof_cm if status else '?'}cm"
+                    f"front sensors us={status.get('ultrasonicCm', '?') if status else '?'}cm "
+                    f"tof={status.get('tofCm', '?') if status else '?'}cm"
                 )
                 stats_line = (
                     f"forwards={total_forward} avoids={total_avoid} "
