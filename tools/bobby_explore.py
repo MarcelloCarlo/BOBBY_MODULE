@@ -2084,14 +2084,17 @@ def main():
                         f"decisive escape lvl{escape_level} "
                         f"(rev {reverse_ms}ms, turn {int(turn_ms)}ms)"
                     )
-                    # Back out ONLY when the front is genuinely close — that
-                    # is backing away from the visible hazard. When the front
-                    # is open (the orbit-triggered case), reversing is blind
-                    # into the shadowed flanks: the 0935 trap had 85-102 cm
-                    # clear ahead, and every escape backed the robot into the
-                    # same flank shadows it then re-detected. Turn in place
-                    # instead; the next cycle's forward will clear the trap.
-                    if front_cm >= 0 and front_cm < args.ultrasonic_floor_cm:
+                    # Back out when the front is genuinely close (backing
+                    # away from the visible hazard) OR when the sensors are
+                    # BLIND (front_cm < 0): in a weak-WiFi pocket the /status
+                    # polls time out, sensors read stale, and front_cm stays
+                    # -1 — the 1039 trap showed the escape then turning in
+                    # place inside the pocket with no way out. A bounded
+                    # reverse is the only escape from a pocket when every
+                    # readable heading is blocked. When the front is OPEN
+                    # (orbit-triggered case), reversing is blind into the
+                    # shadowed flanks — turn in place instead.
+                    if front_cm < 0 or front_cm < args.ultrasonic_floor_cm:
                         send("car", 5)
                         time.sleep(reverse_ms / 1000.0)
                         send("car", 3)
@@ -2137,6 +2140,22 @@ def main():
                         post = bobby.get_status()
                         post_us = int(post.get("ultrasonicCm", -1)) if post else -1
                         post_tof = int(post.get("tofCm", -1)) if post else -1
+                        if post is None:
+                            # Unreachable: cannot verify, but the robot just
+                            # turned away from a blocked heading and the
+                            # drive is a short burst — better than orbiting
+                            # in a weak-WiFi pocket where every check times
+                            # out (1039: 4 turns, all "blocked" by timeouts).
+                            log(
+                                f"  escape turn {attempt + 1}/4 status "
+                                f"unreachable; driving short burst"
+                            )
+                            send("car", 1)
+                            time.sleep(args.burst_ms / 1000.0)
+                            send("car", 3)
+                            time.sleep(0.2)
+                            escaped = True
+                            break
                         if (
                             post_us >= 0 and post_us < args.ultrasonic_floor_cm
                         ) or (
