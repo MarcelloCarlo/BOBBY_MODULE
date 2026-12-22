@@ -256,7 +256,7 @@ A5  I2C SCL (LCD+iToF)       GPIO34 camera Y8
 | HC-SR04 | Working |
 | LCD | Working |
 | iToF | **Dead** — module failed 2026-11-13, replacement on order |
-| Microphone (Uno) | **Faulty** — reads flat 248–250 |
+| Microphone (Uno) | **Working** — resolved 2026-12-22 after being flat since 2026-11-13; likely a loose connection that reseated. Ambient std ~10, speech std 50+ with clipping |
 | Microphone (Pico) | **Working** — level 55–88, varies with sound |
 | Motors | Working |
 | Servo | Working (clamp 10–170) |

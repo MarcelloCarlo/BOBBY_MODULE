@@ -36,6 +36,8 @@ extern uint32_t getTofAgeMillis();
 extern uint8_t getTofStatus();
 extern uint8_t getI2cScan();
 extern uint8_t getReportedSpeed();
+extern void persistSpeed(uint8_t val);
+extern void persistServo(uint8_t val);
 
 // Motor direction values and App protocol commands come from the shared
 // BobbyProtocol library so the ESP32 and Arduino sides cannot drift apart.
@@ -222,6 +224,7 @@ static int handleSpeedCmd(CmdContext &ctx) {
   ctx.txdata[1] = kCmdSpeed;
   ctx.txdata[2] = (byte)val;
   sendRobotPacket(ctx.txdata, 4);
+  persistSpeed((uint8_t)val);
   return 0;
 }
 
@@ -264,6 +267,7 @@ static int handleServoCmd(CmdContext &ctx) {
   ctx.txdata[1] = kCmdServo;
   ctx.txdata[2] = (byte)val;
   sendRobotPacket(ctx.txdata, 4);
+  persistServo((uint8_t)val);
   return 0;
 }
 

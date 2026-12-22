@@ -16,20 +16,35 @@ const BUFFER_SAMPLES = 512;
 // 270 ms. Raise it if the stream crackles on a weak link.
 const SCHEDULE_AHEAD_S = 0.08;
 
-// Tuned for speech intelligibility on this hardware.
+// Tuned for AMBIENT clarity on this hardware.
 //
-// Measured spectrum of the raw stream showed ~58% of the energy below 250 Hz
-// (rumble and DC drift) and almost nothing above 1 kHz, where speech
-// consonants live. The chain therefore cuts hard below 300 Hz, boosts the
-// 1-3 kHz presence band, and gates the residual floor.
+// The previous defaults were tuned for speech intelligibility only: a hard
+// 300 Hz highpass, +8 dB presence boost, and a -40 dB noise gate. That chain
+// made quiet room sounds (footsteps, distant voices, fans) inaudible — the
+// gate silenced everything below speech level and the highpass removed the
+// low-frequency body of ambient noise.
+//
+// The measured signal (2026-12-22): ambient room noise sits at std ~10
+// around the 127 bias point; speech near the mic drives std to 50+ with
+// clipping at both rails. So the mic is HOT, not quiet — the gain can come
+// down and the gate can open, letting ambience through while the compressor
+// still tames loud speech.
+//
+// Changes from the speech-only tuning:
+//   gain     0.5 -> 1.2   : the mic is hot; modest gain, not aggressive
+//   highpass 100 -> 60    : keep more low-frequency ambience (fans, rumble)
+//   presence  8 -> 4      : half the speech boost; ambience is broadband
+//   gate     -40 -> -55   : open the floor; ambient std ~10 must pass
+//   threshold -24 -> -30  : compress only genuinely loud sounds
+//   ratio     6 -> 4      : gentler compression keeps dynamics natural
 const MIC_DEFAULTS = {
-    gain: 0.5,
-    threshold: -24,
-    ratio: 6,
+    gain: 1.2,
+    threshold: -30,
+    ratio: 4,
     release: 0.15,
-    gate: -40,
-    highpass: 100,
-    presence: 8
+    gate: -55,
+    highpass: 60,
+    presence: 4
 };
 
 export function initMicrophone() {

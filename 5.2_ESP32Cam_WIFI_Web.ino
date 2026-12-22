@@ -5,6 +5,7 @@
 #include "freertos/semphr.h"
 #include "diagnostic_log.h"
 #include <BobbyProtocol.h>
+#include <Preferences.h>
 
 #define CAMERA_MODEL_AI_THINKER
 
@@ -168,6 +169,95 @@ volatile uint8_t i2cScan = 255;
 // default on power loss, which is faster than the runner's session boundary.
 volatile uint8_t reportedSpeed = 255;
 
+// ---------------------------------------------------------------------------
+// Persisted robot settings (NVS).
+//
+// The Uno's speed and servo angle live in its RAM and revert to compile-time
+// defaults on a brownout (speed 250, servo 90 — which points at the ceiling
+// on this robot). The ESP32 survives the same brownout more often than the
+// Uno does not, so it remembers the last commanded values in NVS and
+// re-applies them when the Uno's echo disagrees.
+//
+// The check runs in loop() every 5 s: if the echoed speed differs from the
+// remembered command, the Uno reverted — re-send. The servo has no echo, so
+// it is re-applied once at boot and whenever a speed revert is detected (a
+// brownout that wiped the speed almost certainly wiped the servo too).
+// ---------------------------------------------------------------------------
+Preferences robotPrefs;
+uint8_t commandedSpeed = 255;   // last speed sent to the Uno; 255 = none yet
+uint8_t commandedServo = 255;   // last servo angle sent; 255 = none yet
+uint32_t lastSettingsCheckMillis = 0;
+const uint32_t SETTINGS_CHECK_INTERVAL_MS = 5000;
+// Grace period after boot before the first check: the Uno needs a few
+// seconds of echoes before a disagreement means anything.
+const uint32_t SETTINGS_GRACE_MS = 15000;
+
+void loadPersistedSettings()
+{
+  robotPrefs.begin("bobby", true);
+  commandedSpeed = robotPrefs.getUChar("speed", 255);
+  commandedServo = robotPrefs.getUChar("servo", 255);
+  robotPrefs.end();
+}
+
+void persistSpeed(uint8_t val)
+{
+  commandedSpeed = val;
+  robotPrefs.begin("bobby", false);
+  robotPrefs.putUChar("speed", val);
+  robotPrefs.end();
+}
+
+void persistServo(uint8_t val)
+{
+  commandedServo = val;
+  robotPrefs.begin("bobby", false);
+  robotPrefs.putUChar("servo", val);
+  robotPrefs.end();
+}
+
+// Re-apply the remembered settings to the Uno. Called at boot (after the
+// grace period) and whenever the speed echo reveals a revert.
+void reapplySettingsToUno()
+{
+  if (commandedSpeed != 255)
+  {
+    uint8_t packet[4] = {0xAB, BobbyProtocol::kBobbyCmdSpeed, commandedSpeed, 0xFF};
+    Serial.write(packet, sizeof(packet));
+  }
+  if (commandedServo != 255)
+  {
+    uint8_t packet[4] = {0xAB, BobbyProtocol::kBobbyCmdServo, commandedServo, 0xFF};
+    Serial.write(packet, sizeof(packet));
+  }
+}
+
+// Watch the Uno's speed echo and re-apply when it disagrees with the last
+// command. Called from loop().
+void serviceSettingsWatchdog()
+{
+  const uint32_t now = millis();
+  if (now - lastSettingsCheckMillis < SETTINGS_CHECK_INTERVAL_MS)
+    return;
+  lastSettingsCheckMillis = now;
+
+  // Nothing to enforce until a command has been issued this boot.
+  if (commandedSpeed == 255)
+    return;
+
+  // Wait for the Uno's echoes to arrive before judging.
+  if (now < SETTINGS_GRACE_MS)
+    return;
+
+  const uint8_t echoed = getReportedSpeed();
+  if (echoed != 255 && echoed != commandedSpeed)
+  {
+    bobbyLogf("Uno speed reverted (%u, expected %u); re-applying.",
+              (unsigned)echoed, (unsigned)commandedSpeed);
+    reapplySettingsToUno();
+  }
+}
+
 uint8_t getReportedSpeed()
 {
   portENTER_CRITICAL(&telemetryMux);
@@ -289,6 +379,12 @@ void setup()
   Serial.setDebugOutput(false);
   beginBobbyLogCapture();
 
+  // Restore the last commanded speed/servo from NVS so a reboot re-applies
+  // them to the Uno (whose own RAM reverted). The actual re-apply waits for
+  // the grace period in serviceSettingsWatchdog(), giving the Uno time to
+  // boot and start echoing first.
+  loadPersistedSettings();
+
   firmwareResetReason = (uint32_t)esp_reset_reason();
   if (bootCountMagic != 0x424F4242)
   {
@@ -371,6 +467,7 @@ void loop()
   checkManualMotionTimeout(currentMillis);
   serviceWifiRoaming(currentMillis);
   serviceAdaptiveJpegQuality(currentMillis);
+  serviceSettingsWatchdog();
   receiveAudioPackets();
   updateLcdStatus();
 }

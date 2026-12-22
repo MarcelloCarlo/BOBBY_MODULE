@@ -285,28 +285,28 @@
                             <div class="accordion-body">
                                 <div class="mb-3">
                                     <label for="mic-playback-gain" class="form-label">
-                                        Playback gain: <output id="mic-playback-gain-value">0.5×</output>
+                                        Playback gain: <output id="mic-playback-gain-value">1.2×</output>
                                     </label>
                                     <input type="range" class="form-range mic-setting" id="mic-playback-gain" min="0.5"
-                                        max="8" step="0.1" value="0.5">
+                                        max="8" step="0.1" value="1.2">
                                 </div>
                                 <div class="mb-3">
                                     <label for="mic-compressor-threshold" class="form-label">
-                                        Compressor threshold: <output id="mic-compressor-threshold-value">-24
+                                        Compressor threshold: <output id="mic-compressor-threshold-value">-30
                                             dB</output>
                                     </label>
                                     <input type="range" class="form-range mic-setting" id="mic-compressor-threshold"
-                                        min="-60" max="-6" step="1" value="-24">
+                                        min="-60" max="-6" step="1" value="-30">
                                 </div>
                                 <div class="mb-3">
                                     <label for="mic-compressor-ratio" class="form-label">
-                                        Compressor ratio: <output id="mic-compressor-ratio-value">6:1</output>
+                                        Compressor ratio: <output id="mic-compressor-ratio-value">4:1</output>
                                     </label>
                                     <input type="range" class="form-range mic-setting" id="mic-compressor-ratio" min="1"
-                                        max="20" step="1" value="6">
+                                        max="20" step="1" value="4">
                                     <small class="d-block text-muted">
-                                        Above 1:1 this evens out loud and quiet speech. 6:1 is a good
-                                        starting point for voice.
+                                        Above 1:1 this evens out loud and quiet sounds. 4:1 keeps
+                                        ambience natural while taming loud speech.
                                     </small>
                                 </div>
                                 <div class="mb-3">
@@ -318,24 +318,24 @@
                                 </div>
                                 <div class="mb-3">
                                     <label for="mic-highpass" class="form-label">
-                                        Low-cut filter: <output id="mic-highpass-value">100 Hz</output>
+                                        Low-cut filter: <output id="mic-highpass-value">60 Hz</output>
                                     </label>
                                     <input type="range" class="form-range mic-setting" id="mic-highpass" min="20"
-                                        max="600" step="10" value="100">
+                                        max="600" step="10" value="60">
                                 </div>
                                 <div class="mb-3">
                                     <label for="mic-presence" class="form-label">
-                                        Speech presence boost: <output id="mic-presence-value">+8 dB</output>
+                                        Presence boost: <output id="mic-presence-value">+4 dB</output>
                                     </label>
                                     <input type="range" class="form-range mic-setting" id="mic-presence" min="0"
-                                        max="18" step="1" value="8">
+                                        max="18" step="1" value="4">
                                 </div>
                                 <div class="mb-3">
                                     <label for="mic-noise-gate" class="form-label">
-                                        Noise gate: <output id="mic-noise-gate-value">-40 dB</output>
+                                        Noise gate: <output id="mic-noise-gate-value">-55 dB</output>
                                     </label>
                                     <input type="range" class="form-range mic-setting" id="mic-noise-gate" min="-70"
-                                        max="-10" step="1" value="-40">
+                                        max="-10" step="1" value="-55">
                                 </div>
                                 <button type="button" class="btn btn-outline-secondary btn-sm"
                                     id="mic-settings-reset">Reset defaults</button>
