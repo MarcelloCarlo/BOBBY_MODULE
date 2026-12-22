@@ -52,6 +52,8 @@ constexpr uint8_t kDirBottomRight = BobbyProtocol::kBobbyDirBottomRight;
 constexpr uint8_t kDirStop = BobbyProtocol::kBobbyDirStop;
 constexpr uint8_t kDirContrarotate = BobbyProtocol::kBobbyDirContrarotate;
 constexpr uint8_t kDirClockwise = BobbyProtocol::kBobbyDirClockwise;
+constexpr uint8_t kDirSlideRight = BobbyProtocol::kBobbyDirSlideRight;
+constexpr uint8_t kDirSlideLeft = BobbyProtocol::kBobbyDirSlideLeft;
 
 constexpr uint8_t kCmdModel1 = BobbyProtocol::kBobbyCmdModel1;
 constexpr uint8_t kCmdModel2 = BobbyProtocol::kBobbyCmdModel2;
@@ -306,13 +308,15 @@ static const uint8_t kCarValues[] = {
   kCmdModel3,        // 13
   kCmdModel4,        // 14
   kDirContrarotate,  // 15
+  kDirSlideRight,    // 16
+  kDirSlideLeft,     // 17
 };
 
 static int handleCarCmd(CmdContext &ctx) {
   const int val = ctx.val;
   if (val == 3 || val == 11) {
     setManualMotionLease(false);
-  } else if ((val >= 1 && val <= 10) || val == 15) {
+  } else if ((val >= 1 && val <= 10) || (val >= 15 && val <= 17)) {
     setManualMotionLease(true);
   }
   ctx.txdata[1] = kCmdModel1;

@@ -1808,6 +1808,111 @@ def main():
         time.sleep(0.2)
         return True
 
+    def sweep_escape():
+        """Full-circle rotation with per-frame analysis, then drive the best
+        heading.
+
+        Called when the 4-attempt turn search found nothing. Instead of
+        guessing turn amounts, the robot rotates a complete circle in small
+        increments, capturing and scoring EVERY frame:
+          - distance sensors (us/tof) at each heading
+          - camera band features (blocked vote, side brightness)
+        The best heading (max clearance, camera clear) is then re-turned to
+        and driven out. The odometry tracks accumulated rotation so the
+        sweep can stop at exactly one full circle, and a stalled pivot
+        (no rotation between increments) aborts early — no point sweeping
+        if the wheels are not turning.
+
+        Returns True if the robot drove out.
+        """
+        log("  SWEEP ESCAPE: rotating full circle, analyzing every frame")
+        odometer.reset()
+        headings = []          # (accumulated_deg, us, tof, cam_blocked)
+        step_turn_ms = args.spin_ms * 0.8   # ~45-60 deg per increment
+        stall_streak = 0
+
+        while odometer.turn_since() < 330.0 and stall_streak < 3:
+            # Rotate one increment.
+            send("car", "2" if total_corner_escapes % 2 == 0 else "4")
+            time.sleep(step_turn_ms / 1000.0)
+            send("car", 3)
+            time.sleep(0.35)
+
+            # Analyze this heading: sensors + camera.
+            st = bobby.get_status()
+            us = int(st.get("ultrasonicCm", -1)) if st else -1
+            tof = int(st.get("tofCm", -1)) if st else -1
+            f = grab("sweep")
+            cam_blk = False
+            if f:
+                b = measure_floor_band(f, floor_hist)
+                if b:
+                    sep = model.separation()
+                    cam_blk = (
+                        model.blocked(b)
+                        if sep is None or sep >= MIN_SEPARATION
+                        else False
+                    )
+                f.unlink(missing_ok=True)
+
+            rot = odometer.turn_since()
+            headings.append((rot, us, tof, cam_blk))
+            # Odometry stall check: if the view did not rotate, the pivot
+            # failed — three consecutive stalls abort the sweep.
+            if abs(rot - (headings[-2][0] if len(headings) > 1 else 0.0)) < 2.0:
+                stall_streak += 1
+            else:
+                stall_streak = 0
+
+        if not headings:
+            return False
+
+        # Score every heading: sensor clearance first (255/invalid = 0),
+        # camera veto as a penalty. Pick the best.
+        best = None
+        best_score = -1.0
+        for rot, us, tof, cam_blk in headings:
+            us_score = us if 0 <= us < 255 else 0
+            tof_score = tof if 0 <= tof < 255 else 0
+            score = max(us_score, tof_score)
+            if cam_blk:
+                score *= 0.5   # camera says blocked: halve the trust
+            if score > best_score:
+                best_score = score
+                best = (rot, us, tof, cam_blk)
+
+        if best is None or best_score < args.ultrasonic_floor_cm:
+            log(f"  SWEEP ESCAPE: no viable heading (best {best_score:.0f}cm)")
+            return False
+
+        # Turn back to the best heading. The sweep may have passed it; the
+        # accumulated odometry tells how far. Turn the short way around.
+        target_rot, _, _, _ = best
+        current_rot = odometer.turn_since()
+        delta = target_rot - current_rot
+        if delta > 180.0:
+            delta -= 360.0
+        if delta < -180.0:
+            delta += 360.0
+        # ~0.5 deg per ms of spin at speed 150 (measured: spin_ms 450 ~ 90 deg)
+        turn_back_ms = abs(delta) / 0.2
+        if turn_back_ms > 50:
+            direction = "2" if delta > 0 else "4"
+            send("car", direction)
+            time.sleep(turn_back_ms / 1000.0)
+            send("car", 3)
+            time.sleep(0.3)
+
+        log(
+            f"  SWEEP ESCAPE: best heading at {target_rot:.0f}deg "
+            f"(us={best[1]} tof={best[2]} cam={'blk' if best[3] else 'clr'}); driving out"
+        )
+        send("car", 1)
+        time.sleep(args.burst_ms * 2 / 1000.0)
+        send("car", 3)
+        time.sleep(0.3)
+        return True
+
     try:
         while time.monotonic() - start_time < limit_sec:
             elapsed = time.monotonic() - start_time
@@ -2579,11 +2684,19 @@ def main():
                         time.sleep(drive_out_ms / 1000.0)
                         send("car", 3)
                         time.sleep(0.2)
-                        log(f"  escape turn {attempt + 1}/4 OPEN — drove out")
                         escaped = True
                         break
                     if not escaped:
-                        log("  escape: no open heading after 4 turns; will re-assess")
+                        log("  escape: no open heading after 4 turns")
+                        # ESCALATE TO SWEEP: the fixed increments found
+                        # nothing, so rotate a full circle analyzing every
+                        # frame and drive out the best heading. This is the
+                        # "rotate and conclude" strategy: the robot is
+                        # capable of rotating (odometry-verified inside the
+                        # sweep), so a complete picture of every direction
+                        # beats more guessing.
+                        if sweep_escape():
+                            escaped = True
                     last_corner_escape_at = total_avoid
                     total_corner_escapes += 1
                 else:
