@@ -1366,12 +1366,16 @@ def main():
     orbit_streak = 0
 
     def set_lcd(state, thought):
-        row1 = ("AI MODE  " + state)[:16].ljust(16)
-        row2 = thought[:15]
+        # Row 1 is fully allocated to "AI MODE: <state>" (16 chars, space
+        # padded); row 2 carries the thought. Exactly 32 chars, no '\n'
+        # separator: the Uno's fixed 16/16 split renders chars 0-15 as row 1
+        # and 16-31 as row 2, and the 32-char HTTP limit rejects 33.
+        row1 = ("AI MODE: " + state)[:16].ljust(16)
+        row2 = thought[:16]
         try:
             requests.get(
                 f"{bobby.base}/control",
-                params={"var": "lcdtext", "val": row1 + "\n" + row2},
+                params={"var": "lcdtext", "val": row1 + row2},
                 timeout=3,
             )
         except requests.RequestException:
@@ -1387,12 +1391,12 @@ def main():
         unchanged, and it does not update the change-tracking cache so the
         next state refresh restores the normal two-row display.
         """
-        row1 = ("AI MODE  " + last_lcd_state)[:16].ljust(16)
-        row2 = message[:15]
+        row1 = ("AI MODE: " + last_lcd_state)[:16].ljust(16)
+        row2 = message[:16]
         try:
             requests.get(
                 f"{bobby.base}/control",
-                params={"var": "lcdtext", "val": row1 + "\n" + row2},
+                params={"var": "lcdtext", "val": row1 + row2},
                 timeout=3,
             )
         except requests.RequestException:

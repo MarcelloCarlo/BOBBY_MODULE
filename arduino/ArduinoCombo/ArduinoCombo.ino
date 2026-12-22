@@ -354,19 +354,14 @@ bool handleLcdPacket(byte model, byte value)
   }
   if (model == kCmdLcdTextChar)
   {
-    if (lcdTextReceiving && value == '\n' && lcdTextLength <= 16)
-    {
-      while (lcdTextLength < 16)
-      {
-        lcdTextBuffer[lcdTextLength++] = ' ';
-      }
-      lcdTextBuffer[lcdTextLength] = '\0';
-    }
-    else if (lcdTextReceiving && value >= 32 && value <= 126 && lcdTextLength < 32)
+    if (lcdTextReceiving && value >= 32 && value <= 126 && lcdTextLength < 32)
     {
       lcdTextBuffer[lcdTextLength++] = (char)value;
       lcdTextBuffer[lcdTextLength] = '\0';
     }
+    // '\n' is accepted but IGNORED: the display is a fixed 16/16 split, so
+    // row 1 is ALWAYS chars 0-15 and row 2 is chars 16-31. Honoring an
+    // early '\n' let a short first row shift row-2 text into row 1's space.
     return true;
   }
   if (model == kCmdLcdTextEnd)
