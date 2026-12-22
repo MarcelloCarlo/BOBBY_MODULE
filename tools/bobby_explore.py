@@ -58,6 +58,394 @@ except ImportError:
     HAS_CV2 = False
 
 # ---------------------------------------------------------------------------
+# Live object detection (YOLOv8n via cv2.dnn).
+#
+# Detects people and animals in the camera view and greets them on the LCD
+# with a randomised message. Runs on the FULL frame (not the floor band)
+# because faces and bodies appear in the upper half of the image.
+#
+# The model is YOLOv8n at 320x320 input: ~30 ms/frame on this CPU after
+# warmup, ~12 MB ONNX. Only the greeting-worthy classes are kept; furniture
+# detections are ignored.
+#
+# Greetings fire at most once per GREETING_COOLDOWN_SEC per class, so a
+# person standing in view does not spam the LCD every cycle.
+# ---------------------------------------------------------------------------
+YOLO_INPUT = 320
+GREETING_CONFIDENCE = 0.5
+GREETING_COOLDOWN_SEC = 45.0
+# How often YOLO runs at all. Detection costs ~30-70 ms per frame; running it
+# every perception cycle (~2 s) competes with the floor-mapping loop for CPU
+# and adds latency to the collision decision. Mapping is the priority, so
+# detection runs on a fraction of cycles — enough to catch a person or pet
+# standing in view within a few seconds, without taxing every cycle.
+GREETING_EVERY_N_CYCLES = 3
+
+# COCO class ids this build cares about.
+GREETING_CLASSES = {
+    0: "person",
+    15: "bird",
+    16: "cat",
+    17: "dog",
+    18: "horse",
+    19: "sheep",
+    20: "cow",
+    21: "elephant",
+    22: "bear",
+    23: "zebra",
+    24: "giraffe",
+}
+
+GREETINGS = {
+    "person": [
+        "Hi human!",
+        "Hello there!",
+        "Oh hi!",
+        "Beep! Hello!",
+        "Hi friend!",
+        "Nice to see you",
+        "Greetings!",
+        "Well hello!",
+    ],
+    "cat": [
+        "Oh, a cat!",
+        "Meow! Hi cat",
+        "A kitty! Hello",
+        "Hi cat!",
+        "What a cat!",
+        "Purr... hello",
+    ],
+    "dog": [
+        "Oh, a dog!",
+        "Woof! Hi dog",
+        "Hi dog!",
+        "Good dog!",
+        "A doggo! Hi",
+        "Such a good boy",
+    ],
+    "bird": [
+        "Oh, a bird!",
+        "Tweet! Hi bird",
+        "Hi bird!",
+        "A birdie! Hi",
+    ],
+    # Generic animal greeting for the rest (horse, sheep, cow, ...).
+    "_animal": [
+        "Oh, an animal!",
+        "Hello, creature",
+        "Hi animal!",
+        "Beep! An animal",
+    ],
+}
+
+
+def greeting_for(class_name):
+    """Pick a random greeting for a detected class."""
+    import random as _random
+
+    pool = GREETINGS.get(class_name, GREETINGS["_animal"])
+    return _random.choice(pool)
+
+
+class ObjectGreeter:
+    """Runs YOLOv8n on captured frames and greets people/animals.
+
+    Falls back gracefully: without cv2, without the model file, or on any
+    inference error, detect() returns an empty list and the explorer carries
+    on with the rest of its perception.
+    """
+
+    def __init__(self, model_path, log):
+        self.log = log
+        self.net = None
+        self.last_greet_at = {}  # class name -> monotonic time
+        if not HAS_CV2:
+            return
+        try:
+            self.net = cv2.dnn.readNetFromONNX(str(model_path))
+        except cv2.error as e:
+            log(f"WARN: object detection unavailable ({e})")
+
+    @property
+    def available(self):
+        return self.net is not None
+
+    def detect(self, image_path, confidence=None):
+        """Return [(class_name, confidence, (x1,y1,x2,y2)), ...] for hits.
+
+        The box is in full-frame pixel coordinates, used by the look-up
+        behavior to decide whether the subject is above the floor band
+        (worth looking up at) and where horizontally.
+
+        `confidence` overrides GREETING_CONFIDENCE. The ultrasonic-triggered
+        look-up passes a lower floor (0.35): when the ultrasonic has already
+        confirmed something solid is physically close, a partial leg or paw
+        scoring below the normal 0.5 threshold is still real evidence, and
+        rejecting it would make the robot ignore the very subject standing
+        in front of it.
+        """
+        if self.net is None:
+            return []
+        conf_floor = confidence if confidence is not None else GREETING_CONFIDENCE
+        try:
+            img = cv2.imread(str(image_path))
+            if img is None:
+                return []
+            h, w = img.shape[:2]
+            blob = cv2.dnn.blobFromImage(
+                img, 1 / 255.0, (YOLO_INPUT, YOLO_INPUT), swapRB=True, crop=False
+            )
+            self.net.setInput(blob)
+            out = self.net.forward()[0]  # (84, N)
+            boxes = out[:4, :]
+            scores = out[4:, :]
+            class_ids = scores.argmax(axis=0)
+            confidences = scores[class_ids, np.arange(scores.shape[1])]
+
+            hits = []
+            for i in np.where(confidences > conf_floor)[0]:
+                cls = int(class_ids[i])
+                if cls not in GREETING_CLASSES:
+                    continue
+                # Ignore tiny detections: below 4% of frame area they are
+                # usually noise at the image edge, not a real subject.
+                cx, cy, bw, bh = boxes[:, i]
+                if (bw * bh) / (YOLO_INPUT * YOLO_INPUT) < 0.04:
+                    continue
+                # Convert to full-frame pixel box.
+                x1 = int((cx - bw / 2) / YOLO_INPUT * w)
+                y1 = int((cy - bh / 2) / YOLO_INPUT * h)
+                x2 = int((cx + bw / 2) / YOLO_INPUT * w)
+                y2 = int((cy + bh / 2) / YOLO_INPUT * h)
+                hits.append((GREETING_CLASSES[cls], float(confidences[i]), (x1, y1, x2, y2)))
+            return hits
+        except (cv2.error, ValueError):
+            return []
+
+    def maybe_greet(self, hits, now, set_lcd_greeting):
+        """Fire a greeting if the class is off cooldown. Returns the class.
+
+        `hits` items are (class_name, confidence, box) 3-tuples from detect();
+        the box is unused here but must be unpacked to match. The greeting is
+        rendered via set_lcd_greeting, which puts it on the LOWER row and
+        leaves the state display on top.
+        """
+        for class_name, conf, _box in hits:
+            last = self.last_greet_at.get(class_name, -1e9)
+            if now - last < GREETING_COOLDOWN_SEC:
+                continue
+            self.last_greet_at[class_name] = now
+            message = greeting_for(class_name)
+            set_lcd_greeting(message)
+            self.log(f"  GREET: {class_name} ({conf:.2f}) -> \"{message}\"")
+            return class_name
+        return None
+
+# ---------------------------------------------------------------------------
+# Trap detection (OpenCV Tier-2 features).
+#
+# Two mechanisms that together stop the corner-orbit failure mode:
+#
+# 1. FRAME-DIFFERENCE LEARNING GATE: only feed frames into the classifier
+#    when the scene actually changed, which means the robot moved. During a
+#    trap the robot sees near-identical frames of the same wall dozens of
+#    times; learning from all of them drags the block centroid over the
+#    scene's real features until the classifier calls everything blocked.
+#
+# 2. ORB PLACE RECOGNITION: detect when the current view matches a recent
+#    view. A high match ratio against an older frame means the robot is
+#    looking at the same thing — orbiting, not exploring. That signal both
+#    gates learning (redundant) and escalates the escape sooner.
+# ---------------------------------------------------------------------------
+LEARNING_DIFF_MIN = 8.0     # mean abs pixel diff below this = same scene
+PLACE_MATCH_RATIO = 0.4     # matched-descriptor fraction = "seen before"
+PLACE_HISTORY = 10           # frames of history to compare against
+
+
+def frame_difference(prev_path, curr_path):
+    """Mean absolute pixel difference between two grayscale frames.
+
+    Returns 1.0 (assume different) when either frame is unreadable, so a
+    capture failure can never block learning entirely.
+    """
+    if not HAS_CV2 or prev_path is None or curr_path is None:
+        return 1.0
+    try:
+        a = cv2.imread(str(prev_path), cv2.IMREAD_GRAYSCALE)
+        b = cv2.imread(str(curr_path), cv2.IMREAD_GRAYSCALE)
+        if a is None or b is None or a.shape != b.shape:
+            return 1.0
+        return float(cv2.absdiff(a, b).mean())
+    except cv2.error:
+        return 1.0
+
+
+class PlaceRecognizer:
+    """Detects when the robot keeps seeing the same scene.
+
+    ORB features are extracted each cycle and matched against the last
+    PLACE_HISTORY views. A high match count against an older frame means the
+    robot is looking at the same thing — it is orbiting, not exploring.
+
+    Falls back to frame-difference-only when cv2 is unavailable: a very low
+    diff against the previous frame is a weaker but usable same-scene signal.
+    """
+
+    def __init__(self, log):
+        self.log = log
+        self.history = []  # [(descriptors, timestamp)]
+        self.prev_path = None
+        if HAS_CV2:
+            self.orb = cv2.ORB_create(nfeatures=200)
+            self.bf = cv2.BFMatcher(cv2.NORM_HAMMING)
+
+    def seen_before(self, frame_path):
+        """Returns (seen_before: bool, match_ratio: float)."""
+        if not HAS_CV2:
+            # Fallback: raw frame difference against the previous frame.
+            diff = frame_difference(self.prev_path, frame_path)
+            self.prev_path = frame_path
+            return diff < LEARNING_DIFF_MIN * 0.5, 1.0 - diff / 20.0
+
+        try:
+            img = cv2.imread(str(frame_path), cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                return False, 0.0
+            kp, des = self.orb.detectAndCompute(img, None)
+            if des is None or len(des) < 10:
+                return False, 0.0
+
+            best_ratio = 0.0
+            # Compare only against frames at least SKIP_RECENT entries back.
+            # Matching the immediately-previous frames is expected (the
+            # robot moves slowly); an orbit shows up as matching views from
+            # several maneuvers ago. The original time-based filter was
+            # wrong: at the ~2 s cycle rate every history frame was younger
+            # than the 6 s window, so nothing ever matched.
+            SKIP_RECENT = 3
+            comparable = self.history[:-SKIP_RECENT] if len(self.history) > SKIP_RECENT else []
+            for old_des, _old_time in comparable:
+                matches = self.bf.match(des, old_des)
+                good = [m for m in matches if m.distance < 40]
+                ratio = len(good) / len(des)
+                best_ratio = max(best_ratio, ratio)
+
+            self.history.append((des, time.monotonic()))
+            if len(self.history) > PLACE_HISTORY:
+                self.history.pop(0)
+
+            return best_ratio > PLACE_MATCH_RATIO, best_ratio
+        except cv2.error:
+            return False, 0.0
+#
+# Backprojection answers a question the luma statistics cannot: WHICH pixels
+# are floor, not just whether the band averages look odd. A dark shadow and a
+# black chair leg have identical luma; in hue+value they are nothing alike.
+#
+# MEASURED on this room (2026-12-21): hue and saturation overlap heavily
+# between clear floor and obstacles (hue 72-91, sat 71-120 across both
+# classes) — the floor and the furniture are colour-similar. Value separates
+# them far better, so the histogram is 3D over hue/sat/value rather than the
+# conventional 2D hue/sat.
+#
+# The histogram is learned online from frames the classifier already judged
+# "clear", so it adapts to the actual floor under the actual lighting — the
+# same philosophy as the centroid model.
+# ---------------------------------------------------------------------------
+FLOOR_HIST_BINS = (18, 12, 16)  # hue, saturation, value
+FLOOR_HIST_RANGES = [0, 180, 0, 256, 0, 256]
+# Histogram smoothing: spreads each sample over neighbouring bins so a
+# slightly-different shade still counts as floor. Without this the histogram
+# is too sharp and everything reads as non-floor.
+FLOOR_HIST_SMOOTH = 3
+# Backprojection threshold: pixels below this are "not floor". Measured on
+# this room (2026-12-21): clear frames backproject at 10-60 with the smoothed
+# 3D histogram, so 40 was far too strict and read most of the floor as
+# non-floor. 8 keeps genuine floor while still flagging the dark obstacle
+# silhouettes, which backproject near 0.
+BACKPROJ_FLOOR_THRESHOLD = 8
+# Minimum contour area (as a fraction of the band) to count as an obstacle.
+MIN_OBSTACLE_AREA_FRAC = 0.02
+
+
+class FloorHistogram:
+    """Running HSV histogram of what the floor looks like.
+
+    Built from clear frames via an exponential moving average, so it tracks
+    lighting changes without being reset by them. Falls back gracefully:
+    until the first clear frame is seen, backprojection is skipped and the
+    features are absent from the band dict (the classifier ignores absent
+    features, same as brightness in pre-2026-11-14 models).
+    """
+
+    def __init__(self):
+        self.hist = None
+        self.samples = 0
+        # Backprojection medians of the training frames, used to decide
+        # whether this room's floor is colour-separable at all.
+        self._train_medians = []
+
+    def update(self, band_bgr):
+        """Fold a known-clear band into the histogram."""
+        hsv = cv2.cvtColor(band_bgr, cv2.COLOR_BGR2HSV)
+        h = cv2.calcHist([hsv], [0, 1, 2], None, list(FLOOR_HIST_BINS),
+                         FLOOR_HIST_RANGES)
+        # Smooth so near-shades count: a floor pixel under slightly different
+        # lighting lands in an adjacent bin, not a zero bin. filter2D cannot
+        # handle the 3D histogram, so this is a separable box blur along each
+        # axis with edge replication.
+        k = FLOOR_HIST_SMOOTH
+        if k > 1:
+            for axis in range(3):
+                h = np.apply_along_axis(
+                    lambda v: np.convolve(
+                        np.pad(v, k // 2, mode="edge"),
+                        np.ones(k) / k, mode="valid",
+                    ),
+                    axis, h,
+                )
+        cv2.normalize(h, h)
+        if self.hist is None:
+            self.hist = h
+        else:
+            alpha = 0.25
+            self.hist = (1 - alpha) * self.hist + alpha * h
+        self.samples += 1
+        # Record how well this training frame backprojects against the
+        # updated histogram. If clear frames themselves backproject near
+        # zero, the room has no colour contrast and the features would be
+        # noise — the discriminates property reports that.
+        bp = self.backproject(band_bgr)
+        if bp is not None:
+            self._train_medians.append(float(np.median(bp)))
+
+    @property
+    def discriminates(self):
+        """True when backprojection usefully separates floor from non-floor.
+
+        On a colour-contrast floor, clear frames backproject high (they ARE
+        the histogram). Measured on this room the median was 0 even on the
+        training frames, meaning the floor and obstacles share an HSV
+        signature and the features would be pure noise. The threshold of 20
+        requires a meaningful response before the features are reported.
+        """
+        if len(self._train_medians) < 3:
+            return False
+        return float(np.median(self._train_medians)) >= 20
+
+    @property
+    def ready(self):
+        return self.hist is not None and self.samples >= 3
+
+    def backproject(self, band_bgr):
+        """Return the backprojection: bright = floor, dark = not-floor."""
+        if not self.ready:
+            return None
+        hsv = cv2.cvtColor(band_bgr, cv2.COLOR_BGR2HSV)
+        return cv2.calcBackProject([hsv], [0, 1, 2], self.hist,
+                                    FLOOR_HIST_RANGES, 1)
+
+# ---------------------------------------------------------------------------
 # Nearest-centroid scales. These normalise the features so a difference in
 # one does not dominate the distance. The first three were measured on this
 # robot 2026-11-14; the OpenCV pair are normalised to a comparable spread
@@ -121,12 +509,18 @@ class Bobby:
         return False
 
 
-def measure_floor_band(path):
+def measure_floor_band(path, floor_hist=None):
     """Measure the floor band of a captured frame.
 
     Geometry: y 55-80% of the frame, middle 70% horizontally. The bottom ~20%
     is Bobby's own reflective black chassis, which is smooth and would be
     misread as an obstacle, so the window stops at 80% height.
+
+    With OpenCV and a learned FloorHistogram, three extra features are
+    computed (see the Tier-1 notes above the class):
+      nonfloor_pct — backprojection: % of band pixels that are not floor
+      obstacle_height_pct — largest non-floor contour's height as % of band
+      obstacle_center — that contour's horizontal centre, -1..1 (left..right)
 
     Returns a dict of features, or None if the image is unreadable.
     """
@@ -191,22 +585,28 @@ def measure_floor_band(path):
     }
 
     # ---- OpenCV features (optional) ----
-    # Two lighting-tolerant additions to the same feature vector:
+    # Lighting-tolerant additions to the same feature vector:
     #
-    # canny_pct: Canny edge density over the band. Structural edges (chair
-    #   legs, box corners, table edges) produce strong gradients that survive
-    #   brightness changes, whereas the luma-gradient metric above washes out
-    #   when the LED reflects off a glossy floor.
+    # canny_pct: Canny edge density over the band, with Otsu-derived bounds
+    #   so the thresholds self-scale with scene brightness instead of being
+    #   fixed constants that behave differently at LED 80 vs LED 200.
     #
-    # bimodality: Otsu's between-class variance divided by total variance,
-    #   normalised to 0..1. An obstacle silhouette splits the band's
-    #   histogram into two populations (bright floor + dark object) giving a
-    #   high value; open floor is one population giving a low value. Because
-    #   it is a RATIO it is scale-invariant — the same scene reads the same
-    #   bimodality in daylight and under the LED.
+    # bimodality: Otsu between-class variance / total variance, 0..1. An
+    #   obstacle silhouette splits the band's histogram into two populations
+    #   (bright floor + dark object) giving a high value; open floor is one
+    #   population giving a low value. Scale-invariant.
+    #
+    # nonfloor_pct / obstacle_height_pct / obstacle_center: backprojection
+    #   against the learned floor-color histogram. These are SPATIAL: they
+    #   say which pixels are not floor, how big the biggest non-floor blob
+    #   is (a camera-only distance proxy), and where it sits left-to-right
+    #   (a far stronger side-awareness signal than the luma thirds).
     if HAS_CV2:
         band_u8 = np.clip(band, 0, 255).astype(np.uint8)
-        canny = cv2.Canny(band_u8, 50, 150)
+
+        # Adaptive Canny: bounds derived from the frame's own Otsu level.
+        otsu_val, _ = cv2.threshold(band_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        canny = cv2.Canny(band_u8, otsu_val * 0.5, otsu_val)
         result["canny_pct"] = round(100.0 * np.count_nonzero(canny) / canny.size, 1)
 
         counts = np.bincount(band_u8.ravel(), minlength=256).astype(np.float64)
@@ -226,6 +626,66 @@ def measure_floor_band(path):
             result["bimodality"] = round(best_between / total_var, 3) if total_var > 0 else 0.0
         else:
             result["bimodality"] = 0.0
+
+        # Backprojection features: only when a floor histogram has been
+        # learned from at least 3 clear frames.
+        #
+        # MEASURED on this room (2026-12-21): the floor and the obstacles
+        # share the same HSV signature — backprojection distributions are
+        # statistically identical on clear and blocked frames (median 0,
+        # p75 ~11-14 on both). The features are therefore only reported when
+        # they actually discriminate: if the clear-frame backprojection
+        # median is above a floor, the room has colour contrast and the
+        # features are meaningful; otherwise they are omitted and the
+        # classifier falls back to the other dimensions.
+        if floor_hist is not None and floor_hist.ready:
+            band_bgr = np.clip(a[y0:y1, x0:x1, ::-1], 0, 255).astype(np.uint8)
+            backproj = floor_hist.backproject(band_bgr)
+            if backproj is not None and floor_hist.discriminates:
+                not_floor = backproj < BACKPROJ_FLOOR_THRESHOLD
+                result["nonfloor_pct"] = round(
+                    100.0 * np.count_nonzero(not_floor) / not_floor.size, 1
+                )
+
+                mask = not_floor.astype(np.uint8) * 255
+                mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN,
+                                        cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+                contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
+                                               cv2.CHAIN_APPROX_SIMPLE)
+                min_area = MIN_OBSTACLE_AREA_FRAC * mask.size
+                contours = [c for c in contours if cv2.contourArea(c) >= min_area]
+                if contours:
+                    biggest = max(contours, key=cv2.contourArea)
+                    bx, by, bw, bh = cv2.boundingRect(biggest)
+                    result["obstacle_height_pct"] = round(100.0 * bh / mask.shape[0], 1)
+                    result["obstacle_center"] = round(
+                        ((bx + bw / 2.0) / mask.shape[1]) * 2.0 - 1.0, 2
+                    )
+                else:
+                    result["obstacle_height_pct"] = 0.0
+                    result["obstacle_center"] = 0.0
+
+            # Bimodality-driven contour: even without colour contrast, a
+            # strongly bimodal band (obstacle silhouette) yields a usable
+            # dark-region mask via Otsu. This is the fallback that still
+            # provides the spatial features.
+            elif "bimodality" in result and result["bimodality"] >= 0.75:
+                _, otsu_mask = cv2.threshold(
+                    band_u8, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
+                )
+                mask = cv2.morphologyEx(otsu_mask, cv2.MORPH_OPEN,
+                                        cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+                contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
+                                               cv2.CHAIN_APPROX_SIMPLE)
+                min_area = MIN_OBSTACLE_AREA_FRAC * mask.size
+                contours = [c for c in contours if cv2.contourArea(c) >= min_area]
+                if contours:
+                    biggest = max(contours, key=cv2.contourArea)
+                    bx, by, bw, bh = cv2.boundingRect(biggest)
+                    result["obstacle_height_pct"] = round(100.0 * bh / mask.shape[0], 1)
+                    result["obstacle_center"] = round(
+                        ((bx + bw / 2.0) / mask.shape[1]) * 2.0 - 1.0, 2
+                    )
 
     return result
 
@@ -316,6 +776,58 @@ class Model:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(out, f, indent=2)
 
+    def rebase(self, samples, log):
+        """Re-base the model's CLEAR cluster onto calibration-floor samples.
+
+        The calibration frames are captured on open floor at the start of a
+        run, so they are ground-truth "clear" in the CURRENT lighting. A
+        model seeded from a previous session can disagree wildly — e.g.
+        learned in a dark scene (clear brightness ~16, obstacles BRIGHTER at
+        ~60 from LED reflection) while this run's adaptive LED lights the
+        floor to ~78 and obstacles become darker silhouettes. The brightness
+        term then dominates every distance and the robot's own floor
+        classifies as "block", vetoing forward in every direction (measured
+        2026-12-22: d_clear 35 vs d_block 6 on open floor, 37 false vetoes,
+        zero forwards, corner-orbit until manual stop).
+
+        The fix: when the model vetoes its own calibration floor, re-anchor
+        the CLEAR cluster to the calibration averages. After that the floor
+        is at distance 0 from clear on every feature, so it can never veto
+        again. The BLOCK cluster keeps its learned geometry: obstacle
+        features (edge density especially) are far more lighting-stable
+        than floor features — measured in the lit scene, a real obstacle
+        read edge ~32 against the seed's learned block edge 35.3 — and
+        there is no block ground truth at calibration time to re-anchor to.
+        """
+        if not samples or self.clear_edge is None or self.block_edge is None:
+            return
+        cal = {
+            "edge_pct": sum(s["edge_pct"] for s in samples) / len(samples),
+            "std": sum(s["std"] for s in samples) / len(samples),
+            "mean": sum(s["mean"] for s in samples) / len(samples),
+        }
+        if all("canny_pct" in s for s in samples):
+            cal["canny_pct"] = sum(s["canny_pct"] for s in samples) / len(samples)
+        if all("bimodality" in s for s in samples):
+            cal["bimodality"] = sum(s["bimodality"] for s in samples) / len(samples)
+
+        if not self.blocked(cal):
+            return  # model already agrees the calibration floor is clear
+
+        log(
+            f"  REBASE: model vetoes its own calibration floor "
+            f"(e{cal['edge_pct']:.1f}/s{cal['std']:.1f}/b{cal['mean']:.1f}); "
+            f"re-anchoring clear cluster to current lighting "
+            f"(was e{self.clear_edge}/s{self.clear_std}/b{self.clear_bright})"
+        )
+        self.clear_edge = round(cal["edge_pct"], 1)
+        self.clear_std = round(cal["std"], 1)
+        self.clear_bright = round(cal["mean"], 1)
+        if "canny_pct" in cal and self.clear_canny is not None:
+            self.clear_canny = round(cal["canny_pct"], 1)
+        if "bimodality" in cal and self.clear_bimod is not None:
+            self.clear_bimod = round(cal["bimodality"], 3)
+
     def update(self, kind, edge, std, bright, canny=None, bimod=None):
         if kind == "clear":
             if self.clear_edge is None:
@@ -395,7 +907,11 @@ class Model:
         distances to the two centroids removes the sign assumption entirely.
         """
         if self.clear_edge is None or self.block_edge is None:
-            return True  # no model: be cautious
+            # No model yet: the distance sensors still guard the robot, and
+            # returning True here would veto every clear view — the robot
+            # would never drive, never collect a "clear" sample, and stay
+            # unready forever (permanent paralysis on a fresh model).
+            return False
 
         d_clear = ((band["edge_pct"] - self.clear_edge) / EDGE_SCALE) ** 2
         d_block = ((band["edge_pct"] - self.block_edge) / EDGE_SCALE) ** 2
@@ -426,6 +942,113 @@ class Model:
             d_block += ((band["bimodality"] - self.block_bimod) / BIMODAL_SCALE) ** 2
 
         return math.sqrt(d_block) < math.sqrt(d_clear)
+
+
+class LinkAdapter:
+    """Adaptive camera resolution/quality based on link quality.
+
+    The firmware's autoquality already shrinks the JPEG at weak RSSI, but it
+    only touches quality — not resolution — and it cannot know whether the
+    CONSUMER can keep up. This controller watches three signals:
+
+      rssi        — radio link strength (from /status)
+      frame_ms    — how long a capture actually took (end-to-end latency)
+      frame_bytes — payload size (proxy for bandwidth pressure)
+
+    and steps framesize/quality between three profiles:
+
+      STRONG  : framesize 8 (VGA),    quality 10   — full analysis fidelity
+      NORMAL  : framesize 6 (SVGA/2), quality 12   — the usual balance
+      WEAK    : framesize 4 (CIF),    quality 15   — keep the loop alive
+
+    Hysteresis: two consecutive readings must cross a boundary before the
+    profile changes, so a single slow frame does not thrash the camera
+    settings (each change costs the sensor a re-init cycle).
+
+    The analysis features are resolution-independent: the floor band is cut
+    as percentages of frame height/width, so VGA and CIF produce comparable
+    numbers. Lower resolution mainly costs edge-density precision.
+    """
+
+    # (rssi_floor, framesize, quality)
+    #
+    # framesize 8 = VGA 640x480 — the MINIMUM the analysis can use. The floor
+    # band is cut as percentages of frame height, so lower resolutions still
+    # produce numbers, but below VGA the band is only ~120 px tall and the
+    # sampled grid (every 4th pixel) degenerates: edge density and the
+    # near/far split lose the resolution to separate tile seams from noise.
+    # So the profiles vary QUALITY, not resolution, below VGA.
+    PROFILES = [
+        ("weak",  -85, 8, 18),
+        ("normal", -72, 8, 12),
+        ("strong", -60, 8, 10),
+    ]
+
+    def __init__(self, bobby, log):
+        self.bobby = bobby
+        self.log = log
+        self.current = None
+        self._pending = None  # (name, count)
+        # Cooldown: after a profile change, ignore further changes for this
+        # many seconds. Each framesize change costs the sensor a re-init, and
+        # RSSI near a boundary oscillates by +-3 dBm naturally.
+        self._last_change_at = 0.0
+        self.COOLDOWN_SEC = 60.0
+        # Hysteresis: consecutive observations required before switching.
+        self.HYSTERESIS = 4
+
+    def _profile_for(self, rssi, frame_ms, frame_bytes):
+        """Pick a profile from the current measurements."""
+        # Latency dominates: a frame that took >4s means the pipeline is
+        # saturated regardless of RSSI.
+        if frame_ms is not None and frame_ms > 4000:
+            return "weak"
+        if rssi is None:
+            return "normal"
+        for name, floor, _, _ in reversed(self.PROFILES):
+            if rssi >= floor:
+                return name
+        return "weak"
+
+    def update(self, rssi, frame_ms, frame_bytes):
+        """Feed one observation; returns True if the profile changed."""
+        import time as _time
+
+        target = self._profile_for(rssi, frame_ms, frame_bytes)
+
+        if target == self.current:
+            self._pending = None
+            return False
+
+        # Cooldown: a recent change must settle before another.
+        if _time.monotonic() - self._last_change_at < self.COOLDOWN_SEC:
+            return False
+
+        # Hysteresis: require several consecutive observations of the new
+        # target. RSSI near a boundary oscillates +-3 dBm frame to frame;
+        # the explorer cycles every ~2s, so 4 observations spans ~8s of
+        # consistent signal.
+        if self._pending and self._pending[0] == target:
+            self._pending = (target, self._pending[1] + 1)
+        else:
+            self._pending = (target, 1)
+        if self._pending[1] < self.HYSTERESIS:
+            return False
+
+        for name, _, framesize, quality in self.PROFILES:
+            if name == target:
+                self.bobby.send_cmd("framesize", framesize)
+                self.bobby.send_cmd("quality", quality)
+                self.current = target
+                self._pending = None
+                self._last_change_at = _time.monotonic()
+                self.log(
+                    f"  link profile -> {target} "
+                    f"(framesize={framesize} quality={quality} "
+                    f"rssi={rssi} frame={frame_ms}ms/{frame_bytes}B)"
+                )
+                return True
+        return False
 
 
 def age_ms(value):
@@ -482,6 +1105,15 @@ def main():
             f.write(entry + "\n")
 
     bobby = Bobby(args.ip)
+    floor_hist = FloorHistogram() if HAS_CV2 else None
+    link = LinkAdapter(bobby, log)
+    greeter = ObjectGreeter(Path(__file__).parent / "models" / "yolov8n.onnx", log)
+    recognizer = PlaceRecognizer(log)
+    if greeter.available:
+        log("object detection: on (YOLOv8n)")
+    else:
+        log("object detection: off (model unavailable)")
+    log("trap detection: on (frame-diff + ORB place recognition)")
 
     def send(var, val):
         bobby.send_cmd(var, val)
@@ -532,6 +1164,9 @@ def main():
     send("servo", args.servo_center)
     send("speed", args.speed)
     send("flash", 0)
+    # Initial camera profile: the LinkAdapter takes over from the first
+    # perception cycle and steps framesize/quality to match conditions.
+    send("framesize", 8)
     send("quality", 10)
     send("fps", 10)
     send("lcd", "text")
@@ -548,7 +1183,7 @@ def main():
         f = grab("amb")
         if not f:
             return None
-        m = measure_floor_band(f)
+        m = measure_floor_band(f, floor_hist)
         f.unlink(missing_ok=True)
         return m
 
@@ -579,7 +1214,7 @@ def main():
     for i in range(6):
         f = grab(f"cal{i}")
         if f:
-            m = measure_floor_band(f)
+            m = measure_floor_band(f, floor_hist)
             if m:
                 samples.append(m)
             f.unlink(missing_ok=True)
@@ -597,10 +1232,40 @@ def main():
     log(f"calibrated floor band: edge={base_edge}% std={base_std} near/far={base_near_far}")
     log("  (samples: " + " ".join(
         f"e{s['edge_pct']}/s{s['std']}/n{s['near_far']}" for s in samples) + ")")
+
+    # The calibration frames are ground-truth clear floor in THIS lighting.
+    # A model seeded from a previous session can be stale (learned in a dark
+    # scene while this run lights the LED): re-base it before the first
+    # decision, or every clear view vetoes forward and the robot orbits.
+    model.rebase(samples, log)
     log(
         "classifier: nearest-centroid over edge/std/brightness "
         f"(model={'learned' if model.ready else 'default'})"
     )
+
+    # Seed the floor-color histogram from the calibration frames. These were
+    # captured on open floor at the start of the run, so they are trusted
+    # clear examples — the same assumption the centroid calibration makes.
+    if floor_hist is not None:
+        for i in range(6):
+            f = out_dir / f"tmp-cal{i}.jpg"
+            if f.exists():
+                try:
+                    img = Image.open(f).convert("RGB")
+                    a = np.asarray(img, dtype=np.float32)
+                    hh, ww = a.shape[0], a.shape[1]
+                    band_bgr = np.clip(
+                        a[int(hh * 0.55):int(hh * 0.80),
+                          int(ww * 0.15):int(ww * 0.85), ::-1],
+                        0, 255,
+                    ).astype(np.uint8)
+                    floor_hist.update(band_bgr)
+                except Exception:
+                    pass
+        log(
+            f"floor histogram: {floor_hist.samples} calibration samples "
+            f"({'ready' if floor_hist.ready else 'warming up'})"
+        )
 
     # Side-awareness baseline: the flash LED is off-centre, so one side is
     # naturally darker. Only a departure from THAT is an intrusion.
@@ -646,10 +1311,47 @@ def main():
     us_stale_reuse = 0
     last_lcd_state = ""
     last_lcd_thought = ""
+    # Ultrasonic-triggered look-up cooldown timestamp.
+    last_us_lookup_at = -1e9
+    # Cycle counter for the every-Nth-cycle object detection.
+    detection_cycle = 0
+    # Stuck-ToF detector state.
+    tof_history = []
+    tof_stuck_streak = 0
+    tof_stuck_flagged = False
+    tof_stuck_ignored = 0
+    # Corner-escape escalation: the escape level grows with consecutive
+    # escapes and resets when a forward move succeeds.
+    last_forward_escape_reset = 0
+    # Trap detection: previous frame path for the learning gate, and the
+    # orbit streak from place recognition.
+    prev_frame_path = None
+    orbit_streak = 0
 
     def set_lcd(state, thought):
         row1 = ("AI MODE  " + state)[:16].ljust(16)
         row2 = thought[:15]
+        try:
+            requests.get(
+                f"{bobby.base}/control",
+                params={"var": "lcdtext", "val": row1 + "\n" + row2},
+                timeout=3,
+            )
+        except requests.RequestException:
+            pass
+
+    def set_lcd_greeting(message):
+        """Show a greeting on the LOWER row only.
+
+        The top row keeps the current state (EXPLORE / AVOID / ...) so the
+        greeting reads as a speech bubble under what the robot is doing,
+        rather than replacing the status display. The greeting is NOT fed
+        through set_lcd_if_changed: it must render even when the state is
+        unchanged, and it does not update the change-tracking cache so the
+        next state refresh restores the normal two-row display.
+        """
+        row1 = ("AI MODE  " + last_lcd_state)[:16].ljust(16)
+        row2 = message[:15]
         try:
             requests.get(
                 f"{bobby.base}/control",
@@ -677,7 +1379,7 @@ def main():
             time.sleep(0.55)  # MG90S travel + auto-exposure settle
             f = grab(f"sweep{a}")
             if f:
-                band = measure_floor_band(f)
+                band = measure_floor_band(f, floor_hist)
                 if band:
                     results.append(
                         {
@@ -696,7 +1398,13 @@ def main():
     def rear_safe(side_left, side_right, front_cm):
         """Allow a short reverse when the front is close (backing away from a
         known hazard); refuse when the front is clear AND a flank is intruded,
-        because then the reverse is blind into an unknown."""
+        because then the reverse is blind into an unknown.
+
+        Callers pass the DECISION LADDER's front_cm (ToF preferred, ultrasonic
+        fallback) — not raw tof_cm. In this room the ToF reads 255 (out of
+        range) while the ultrasonic is valid; passing tof_cm made rear_safe
+        see "front clear" on every call and refuse all 35 reverses during the
+        0935 corner-orbit even though the front was genuinely open."""
         if front_cm is not None and 0 <= front_cm < args.ultrasonic_floor_cm:
             return True
         if side_left or side_right:
@@ -718,9 +1426,168 @@ def main():
             elapsed = time.monotonic() - start_time
 
             # ---- PERCEIVE ----
+            frame_start = time.monotonic()
             frame = grab("live")
-            band = measure_floor_band(frame) if frame else None
+            frame_ms = (time.monotonic() - frame_start) * 1000 if frame else None
+            frame_bytes = frame.stat().st_size if frame else None
+            band = measure_floor_band(frame, floor_hist) if frame else None
             status = bobby.get_status()
+
+            # ---- TRAP DETECTION ----
+            # Two signals, both computed from the frame we already grabbed:
+            #
+            # scene_diff: how much the view changed since last cycle. A
+            #   near-zero diff means the robot is stationary (or staring at
+            #   the same wall after a turn that didn't take). Learning is
+            #   gated on this: feeding near-identical trap frames into the
+            #   classifier is what poisoned the block cluster during the
+            #   0836 corner-orbit (68 blocked samples from one spot).
+            #
+            # seen_before: ORB match against views older than ~6 s. A high
+            #   ratio means the robot has returned to a view it recently
+            #   saw — orbiting. The streak counts consecutive same-scene
+            #   cycles and is surfaced in the log; a long streak is the
+            #   signal to escalate the escape sooner.
+            scene_diff = frame_difference(prev_frame_path, frame) if frame else 1.0
+            seen_before, match_ratio = (
+                recognizer.seen_before(frame) if frame else (False, 0.0)
+            )
+            if seen_before:
+                orbit_streak += 1
+            else:
+                orbit_streak = 0
+            if orbit_streak == 5:
+                log(
+                    f"  ORBIT: same scene x{orbit_streak} "
+                    f"(match {match_ratio:.2f}, diff {scene_diff:.1f})"
+                )
+            # Track the previous frame for the next cycle's diff. The live
+            # frame is renamed or deleted later, so copy it to a stable path.
+            if frame:
+                prev_keep = out_dir / "tmp-prev.jpg"
+                try:
+                    import shutil as _shutil
+
+                    _shutil.copyfile(frame, prev_keep)
+                    prev_frame_path = prev_keep
+                except OSError:
+                    prev_frame_path = None
+            else:
+                prev_frame_path = None
+
+            # Adaptive link profile: step framesize/quality to match the
+            # radio and pipeline conditions. Hysteresis inside prevents
+            # thrashing on a single slow frame.
+            if status is not None:
+                link.update(
+                    status.get("rssi"),
+                    frame_ms,
+                    frame_bytes,
+                )
+
+            # ---- LIVE OBJECT DETECTION (secondary priority) ----
+            # People and animals get a randomised LCD greeting, and the
+            # camera looks up at them. Runs on the full frame, not the floor
+            # band, because faces and bodies sit in the upper half.
+            #
+            # PRIORITY NOTE: floor mapping and collision avoidance come
+            # first. Detection only runs every Nth cycle so its ~30-70 ms
+            # inference cost does not tax the mapping loop; a subject in view
+            # is still caught within a few seconds.
+            #
+            # LED COURTESY: the adaptive lighting can push the LED to 200/255
+            # at night. Pointing a camera with that LED up at someone's face
+            # is blinding, so the LED is dimmed BEFORE the servo lifts, then
+            # restored after the look-up completes.
+            detection_cycle += 1
+            if frame and greeter.available and detection_cycle % GREETING_EVERY_N_CYCLES == 0:
+                hits = greeter.detect(frame)
+                if hits:
+                    greeted = greeter.maybe_greet(hits, time.monotonic(), set_lcd_greeting)
+
+                    # Look up at the subject when the detection sits above
+                    # the floor band — that means a face or body, not paws on
+                    # the floor. Only while greeting (cooldown-gated) so the
+                    # robot does not stop exploring to stare.
+                    if greeted is not None:
+                        best = max(hits, key=lambda h: h[1])
+                        name, conf, (x1, y1, x2, y2) = best
+                        # The floor band occupies y 55-80% of the frame. A
+                        # subject whose centre is above 55% is worth a look.
+                        # y-coordinates are pixels; recompute from the image.
+                        try:
+                            from PIL import Image as _Img
+
+                            with _Img.open(frame) as _im:
+                                _fw, _fh = _im.size
+                            subject_cy = (y1 + y2) / 2.0
+                            if subject_cy < _fh * 0.55:
+                                # Dim the LED first: courtesy for the human
+                                # or pet about to be looked at.
+                                if flash_level > 40:
+                                    send("flash", 40)
+                                    time.sleep(0.3)
+                                # Lift the camera to face height. The servo
+                                # range is 10-170 with 90 straight ahead;
+                                # 120-135 looks up at a standing adult from
+                                # chassis height.
+                                send("servo", 125)
+                                time.sleep(0.6)
+                                log(f"  LOOK UP: {name} at y{int(subject_cy)}/{_fh}")
+                                # Hold the gaze briefly, then return to the
+                                # floor view and restore the LED.
+                                time.sleep(1.2)
+                                send("servo", args.servo_center)
+                                if flash_level > 0:
+                                    send("flash", flash_level)
+                                time.sleep(0.4)
+                        except Exception:
+                            pass
+
+                # ---- ULTRASONIC-TRIGGERED LOOK-UP ----
+                # Close-range subjects (under ~1 m) often show the camera
+                # only feet or a partial leg — not enough for YOLO at the
+                # normal 0.5 threshold. But the ultrasonic sees them
+                # perfectly: a solid echo at person-distance means something
+                # is physically there. When that happens and the camera found
+                # nothing, lift the servo for one frame and re-detect with a
+                # lower confidence floor: the ultrasonic already confirmed
+                # the subject exists, so weaker visual evidence is enough.
+                elif (
+                    status is not None
+                    and 15 <= int(status.get("ultrasonicCm", 255)) <= 100
+                    and int(status.get("ultrasonicAgeMs", 2**31)) < 1500
+                ):
+                    # Cooldown so a person standing in front of the robot
+                    # does not trigger a lift every cycle.
+                    now_mono = time.monotonic()
+                    if now_mono - last_us_lookup_at >= 30.0:
+                        last_us_lookup_at = now_mono
+                        # LED courtesy before lifting.
+                        if flash_level > 40:
+                            send("flash", 40)
+                            time.sleep(0.3)
+                        send("servo", 125)
+                        time.sleep(0.6)
+                        probe = grab("uslookup")
+                        if probe:
+                            probe_hits = greeter.detect(probe, confidence=0.35)
+                            if probe_hits:
+                                greeted = greeter.maybe_greet(
+                                    probe_hits, now_mono, set_lcd_greeting
+                                )
+                                if greeted:
+                                    best = max(probe_hits, key=lambda h: h[1])
+                                    log(
+                                        f"  LOOK UP (us-triggered): {best[0]} "
+                                        f"({best[1]:.2f})"
+                                    )
+                                    time.sleep(1.2)
+                            probe.unlink(missing_ok=True)
+                        send("servo", args.servo_center)
+                        if flash_level > 0:
+                            send("flash", flash_level)
+                        time.sleep(0.4)
 
             us_cm = int(status.get("ultrasonicCm", -1)) if status else -1
             us_age = age_ms(status.get("ultrasonicAgeMs")) if status else -1
@@ -736,6 +1603,49 @@ def main():
             # ---- SENSOR VALIDITY ----
             tof_valid = tof_cm >= 0 and 0 <= tof_age < 1000
             tof_present = tof_age >= 0 and tof_age < 1000
+
+            # ---- STUCK-TOF DETECTOR ----
+            # A wedged ToF reads the SAME distance regardless of heading.
+            # MEASURED (2026-12-22): during a corner-orbit intervention the
+            # ToF read exactly 20 cm through a full 360-degree rotation while
+            # the ultrasonic varied 81-96 cm — the ToF was seeing the floor
+            # at its mounting angle, not an obstacle. The decision ladder
+            # trusts tof < floor unconditionally, so a stuck ToF makes every
+            # direction look blocked and the robot orbits forever.
+            #
+            # Detection: track the last N distinct ToF values. If the reading
+            # has not changed at all while the ultrasonic HAS varied, the ToF
+            # is wedged — ignore it and fall back to ultrasonic + camera.
+            if tof_valid:
+                if tof_history and tof_history[-1] != tof_cm:
+                    tof_history.append(tof_cm)
+                    if len(tof_history) > 8:
+                        tof_history = tof_history[-8:]
+                elif not tof_history:
+                    tof_history.append(tof_cm)
+                # Count how many consecutive identical readings.
+                if len(tof_history) >= 2 and tof_history[-1] == tof_history[-2]:
+                    tof_stuck_streak += 1
+                else:
+                    tof_stuck_streak = 0
+                # 10 identical readings (~20 s at cycle rate) while the
+                # ultrasonic shows variance = wedged.
+                if tof_stuck_streak >= 10 and us_valid and len(us_history) >= 2:
+                    if max(us_history) - min(us_history) >= 5:
+                        if not tof_stuck_flagged:
+                            log(
+                                f"  TOF STUCK: read {tof_cm}cm x{tof_stuck_streak} "
+                                f"while us varied {min(us_history)}-{max(us_history)}; ignoring ToF"
+                            )
+                            tof_stuck_flagged = True
+                        tof_valid = False
+                        tof_present = False
+                        tof_stuck_ignored += 1
+                elif tof_stuck_streak == 0 and tof_stuck_flagged:
+                    # Reading changed again — ToF recovered.
+                    log("  TOF STUCK: recovered, trusting ToF again")
+                    tof_stuck_flagged = False
+
             # When the ToF is absent the ultrasonic is the ONLY sensor, so its
             # age window widens and the last good reading is retained.
             us_age_limit = 1500 if tof_present else 4000
@@ -771,12 +1681,21 @@ def main():
             elif us_valid and us_median < 255:
                 front_cm = us_median
 
+            # Ground-truth avoid: a distance sensor (not the camera) says
+            # something is physically ahead. This is the trusted label for
+            # block learning — the camera's own veto cannot bootstrap a
+            # stale model into a new lighting (chicken-and-egg: rebased
+            # models rarely veto, so gating block learning on cam_blocked
+            # would never re-learn blocks in the new lighting).
+            sensor_avoid = False
             if not tof_valid and not us_valid:
                 action, reason, thought = "stop", "no distance sensor", "sensors blind"
             elif tof_valid and tof_cm < args.ultrasonic_floor_cm:
                 action, reason, thought = "avoid", f"tof {tof_cm}cm", f"tof {tof_cm}cm"
+                sensor_avoid = True
             elif us_valid and us_median < args.ultrasonic_floor_cm:
                 action, reason, thought = "avoid", f"us {us_median}cm", f"us {us_median}cm"
+                sensor_avoid = True
             elif cam_blocked:
                 # CAMERA VETO: both distance sensors report clear but the
                 # floor band looks blocked. Absorbing obstacles (rope posts,
@@ -798,7 +1717,21 @@ def main():
                 elif steer_ready and side_right and not side_left:
                     action, reason, thought = "steerLeft", f"side R {side_detail}", "side right"
                 elif side_left and side_right:
-                    action, reason, thought = "avoid", f"both sides {side_detail}", "narrow gap"
+                    # Narrow gap ONLY matters when something is ahead to
+                    # squeeze past. With the front open (both distance
+                    # sensors clear and the camera not vetoing), driving on
+                    # is correct — the 0935 intervention measured 85-102 cm
+                    # clear ahead while both flanks read shadowed, and the
+                    # both-sides veto trapped the robot in a corner-orbit
+                    # (22 forwards alongside the shadows, then 35 refused
+                    # reverses). The flanks are a warning about the SIDES,
+                    # not a reason to stop making progress.
+                    if front_cm >= 0 and front_cm < args.slow_approach_cm:
+                        action, reason, thought = (
+                            "avoid", f"both sides {side_detail}", "narrow gap"
+                        )
+                    else:
+                        thought = f"flanks {side_detail}, front open"
 
             # ---- SLOW APPROACH ----
             if action == "forward" and 0 <= front_cm < args.slow_approach_cm:
@@ -855,22 +1788,64 @@ def main():
                 send("car", 3)
                 time.sleep(0.2)
                 total_forward += 1
+                # A successful forward resets the corner-escape escalation:
+                # the previous escape worked, so the next trap starts gentle.
+                last_forward_escape_reset = total_corner_escapes
 
-                # LEARN: after driving, look again. A still-healthy band is a
-                # confirmed "clear" example.
+                # LEARN: the PRE-MOVE band is a confirmed "clear" example —
+                # both distance sensors reported open floor, the camera did
+                # not veto, and the drive succeeded. The post-move frame is
+                # NOT used for labelling: self-labelling it with the model's
+                # own vote is circular (a rebased model can label a real
+                # obstacle view "clear" and poison the cluster), and the
+                # post-move frame is what the NEXT cycle's decision sees
+                # anyway. Gated on scene change: learning from a frame
+                # identical to the last one adds no information.
+                if band and scene_diff >= LEARNING_DIFF_MIN:
+                    model.update(
+                        "clear",
+                        band["edge_pct"],
+                        band["std"],
+                        band["mean"],
+                        band.get("canny_pct"),
+                        band.get("bimodality"),
+                    )
+                    # Confirmed-clear frames also train the floor-color
+                    # histogram, so it keeps adapting as the robot moves
+                    # between lighting conditions.
+                    if floor_hist is not None:
+                        try:
+                            img = Image.open(frame).convert("RGB")
+                            a = np.asarray(img, dtype=np.float32)
+                            hh, ww = a.shape[0], a.shape[1]
+                            band_bgr = np.clip(
+                                a[int(hh * 0.55):int(hh * 0.80),
+                                  int(ww * 0.15):int(ww * 0.85), ::-1],
+                                0, 255,
+                            ).astype(np.uint8)
+                            floor_hist.update(band_bgr)
+                        except Exception:
+                            pass
+
+                # Post-move frame: still useful for the floor histogram when
+                # the pre-move band was clear (more clear-floor colour
+                # coverage), but never for cluster labelling.
                 after = grab("after")
                 if after:
-                    after_band = measure_floor_band(after)
-                    if after_band:
-                        kind = "block" if model.blocked(after_band) else "clear"
-                        model.update(
-                            kind,
-                            after_band["edge_pct"],
-                            after_band["std"],
-                            after_band["mean"],
-                            after_band.get("canny_pct"),
-                            after_band.get("bimodality"),
-                        )
+                    after_band = measure_floor_band(after, floor_hist)
+                    if after_band and floor_hist is not None:
+                        try:
+                            img = Image.open(after).convert("RGB")
+                            a = np.asarray(img, dtype=np.float32)
+                            hh, ww = a.shape[0], a.shape[1]
+                            band_bgr = np.clip(
+                                a[int(hh * 0.55):int(hh * 0.80),
+                                  int(ww * 0.15):int(ww * 0.85), ::-1],
+                                0, 255,
+                            ).astype(np.uint8)
+                            floor_hist.update(band_bgr)
+                        except Exception:
+                            pass
                     after.unlink(missing_ok=True)
 
             elif action == "unstuck":
@@ -880,7 +1855,7 @@ def main():
                 level = total_unstuck % 4
                 send("speed", 180)
                 if level == 0:
-                    safe_reverse(600, side_left, side_right, tof_cm)
+                    safe_reverse(600, side_left, side_right, front_cm)
                     send("car", 1)
                     time.sleep(0.6)
                     send("car", 3)
@@ -899,7 +1874,7 @@ def main():
                         send("car", 3)
                         time.sleep(0.15)
                 else:
-                    safe_reverse(900, side_left, side_right, tof_cm)
+                    safe_reverse(900, side_left, side_right, front_cm)
                     send("car", 15)
                     time.sleep(0.9)
                     send("car", 3)
@@ -935,12 +1910,23 @@ def main():
                 send("car", 3)
                 time.sleep(0.2)
 
-                # LEARN: only record a blocked example when the CAMERA judged
-                # this band blocked. An avoid triggered by a distance sensor
-                # says nothing about the floor band, and recording it anyway
-                # is what polluted the block cluster until the discriminator
-                # inverted.
-                if band and cam_blocked:
+                # LEARN: record a blocked example when a DISTANCE SENSOR
+                # (ground truth) confirmed something ahead AND the scene
+                # actually changed since the last learning frame.
+                #
+                # The old gate (camera's own veto) could not bootstrap a
+                # stale model into new lighting: after a rebase the camera
+                # rarely vetoes, so block samples were never learned and the
+                # block cluster stayed frozen in the old scene's features.
+                # Distance-sensor avoids are the ground truth the camera
+                # should be learning to predict.
+                #
+                # The scene-diff condition stops a stationary robot in a
+                # trap from flooding the block cluster with near-identical
+                # frames of the same wall — 68 such samples during the 0836
+                # corner-orbit dragged the block centroid over the scene's
+                # real features until everything read blocked.
+                if band and sensor_avoid and scene_diff >= LEARNING_DIFF_MIN:
                     model.update(
                         "block",
                         band["edge_pct"],
@@ -950,7 +1936,7 @@ def main():
                         band.get("bimodality"),
                     )
 
-                reversed_ok = safe_reverse(args.reverse_ms, side_left, side_right, tof_cm)
+                reversed_ok = safe_reverse(args.reverse_ms, side_left, side_right, front_cm)
                 if not reversed_ok:
                     total_rear_blocked += 1
                 time.sleep(0.25)
@@ -965,22 +1951,45 @@ def main():
                 # alternates direction each escape so the robot cannot orbit
                 # the same corner forever.
                 #
+                # ESCALATION: consecutive escapes grow the reverse and the
+                # turn. The first escape tries the gentle maneuver; if the
+                # robot is STILL trapped (another escape fires soon after),
+                # each subsequent escape backs out further and turns wider,
+                # because the previous amount demonstrably did not clear the
+                # trap. The streak resets once a forward move succeeds.
+                #
                 # The turn uses the per-motor-group command for an
                 # asymmetric pivot when the firmware supports it: outer
                 # wheels fast, inner wheels slow turns tighter than a
                 # symmetric spin at the same speed.
-                corner_trapped = total_rear_blocked >= 6 and (total_avoid - last_corner_escape_at) >= 6
+                corner_trapped = (
+                    total_rear_blocked >= 6
+                    and (total_avoid - last_corner_escape_at) >= 6
+                ) or (orbit_streak >= 8 and total_avoid - last_corner_escape_at >= 3)
                 if corner_trapped:
+                    # Escalation level: how many escapes since the last
+                    # successful forward move.
+                    escape_level = min(total_corner_escapes - last_forward_escape_reset, 5)
+                    reverse_ms = 900 + escape_level * 600   # 0.9s .. 3.9s
+                    turn_ms = args.spin_ms * (4.0 + escape_level * 1.5)  # wider each time
+
                     log(
                         f"  CORNER TRAP: {total_rear_blocked} refused reverses; "
-                        f"executing decisive escape"
+                        f"decisive escape lvl{escape_level} "
+                        f"(rev {reverse_ms}ms, turn {int(turn_ms)}ms)"
                     )
-                    # Back out: front is close, so this is away from the
-                    # visible hazard. Bounded and slow.
-                    send("car", 5)
-                    time.sleep(0.9)
-                    send("car", 3)
-                    time.sleep(0.3)
+                    # Back out ONLY when the front is genuinely close — that
+                    # is backing away from the visible hazard. When the front
+                    # is open (the orbit-triggered case), reversing is blind
+                    # into the shadowed flanks: the 0935 trap had 85-102 cm
+                    # clear ahead, and every escape backed the robot into the
+                    # same flank shadows it then re-detected. Turn in place
+                    # instead; the next cycle's forward will clear the trap.
+                    if front_cm >= 0 and front_cm < args.ultrasonic_floor_cm:
+                        send("car", 5)
+                        time.sleep(reverse_ms / 1000.0)
+                        send("car", 3)
+                        time.sleep(0.3)
 
                     # Long turn, alternating direction per escape.
                     turn = "2" if total_corner_escapes % 2 == 0 else "4"
@@ -993,7 +2002,7 @@ def main():
                             send("motorgroup", "5,90")    # left slow
                             send("motorgroup", "10,200")  # right fast
                     send("car", turn)
-                    time.sleep(args.spin_ms * 4.0 / 1000.0)
+                    time.sleep(turn_ms / 1000.0)
                     send("car", 3)
                     if status is not None and status.get("motorSpeed") is not None:
                         send("motorgroup", "15,255")  # restore symmetric
@@ -1047,18 +2056,30 @@ def main():
                     )
                 else:
                     learned = f"learning ({model.clear_n} clear / {model.block_n} block)"
+
+                # Tier-1 spatial features, when the histogram is ready.
+                if band and "nonfloor_pct" in band:
+                    learned += (
+                        f" | nf{band['nonfloor_pct']}% "
+                        f"ob{band.get('obstacle_height_pct', 0)}%@{band.get('obstacle_center', 0):+.2f}"
+                    )
                 log(
                     f"t={elapsed:5.0f}s {action:<8} {reason:<24} "
                     f"fwd={total_forward} avoid={total_avoid} steer={total_steer} "
                     f"stuck={total_unstuck} blind={total_blind} rearX={total_rear_blocked} "
-                    f"corner={total_corner_escapes} usReuse={us_stale_reuse} | {learned}"
+                    f"corner={total_corner_escapes} usReuse={us_stale_reuse} "
+                    f"tofStuck={tof_stuck_ignored} orbit={orbit_streak} | {learned}"
                 )
 
     except KeyboardInterrupt:
         log("interrupted by user")
     finally:
         send("car", 3)
-        send("speed", 240)
+        # Restore the RUN's speed, not a hardcoded 240. The cleanup used to
+        # reset to 240 unconditionally, which the auto-learn runner's
+        # speed-drift check then flagged at the next session start — every
+        # session opened with a spurious "SPEED DRIFT" line and a re-apply.
+        send("speed", args.speed)
         set_lcd("DONE   ", "run complete")
         save_model()
         log(
@@ -1075,3 +2096,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

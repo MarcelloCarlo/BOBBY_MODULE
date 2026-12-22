@@ -17,7 +17,10 @@ WHAT IT DOES ON TRIGGER
      that is a judgement call, not a threshold.
 
 TRIGGERS (any one fires the intervention):
-  avoid-loop    : >= 25 avoids with <= 2 forwards in the window
+  avoid-loop    : >= 10 avoids with <= 2 forwards in the window
+                  (status lines log every 20 s, so the 300 s window holds
+                  at most ~15 avoid events — the old default of 25 could
+                  never fire)
   no-progress   : zero forwards for >= 5 minutes while not blind
   blind-stall   : both distance sensors stale for >= 3 minutes
   reboot-storm  : >= 3 reboots within the window
@@ -71,7 +74,7 @@ def main():
     p = argparse.ArgumentParser(description="Bobby stuck-supervisor")
     p.add_argument("--run-dir", required=True, help="the active runs/<...> folder")
     p.add_argument("--ip", default="192.168.254.105")
-    p.add_argument("--avoid-loop", type=int, default=25,
+    p.add_argument("--avoid-loop", type=int, default=10,
                    help="avoids (with <=2 forwards) in window that trigger")
     p.add_argument("--no-progress-sec", type=int, default=300,
                    help="seconds without a forward move that trigger")
@@ -81,6 +84,14 @@ def main():
                    help="reboots in window that trigger")
     p.add_argument("--corner-orbit", type=int, default=6,
                    help="corner escapes in window that trigger")
+    # Settings re-applied after a detected reboot. The Uno's speed and servo
+    # angle live in RAM and revert to their compile-time defaults on a
+    # brownout — speed 250 and servo 90 (which points at the ceiling on this
+    # robot). Re-applying here closes the gap until the next session boundary.
+    p.add_argument("--speed", type=int, default=150,
+                   help="motor speed to re-apply after a reboot")
+    p.add_argument("--servo", type=int, default=42,
+                   help="servo angle to re-apply after a reboot")
     args = p.parse_args()
 
     run_dir = Path(args.run_dir)
@@ -98,6 +109,10 @@ def main():
     last_forward_at = time.monotonic()
     blind_since = None
     baseline_boot = None
+    # Byte offset of the log already processed. The whole file is re-read
+    # every poll (simplest way to catch a session restart that truncates
+    # nothing), so this marks where counting left off.
+    last_read_offset = 0
 
     def fire(trigger, detail):
         """Stop everything, capture evidence, write the marker, exit."""
@@ -208,14 +223,25 @@ def main():
         # session and only count increments within the same session. The
         # session marker is the "EXPLORER (python) START" line that precedes
         # each session's counters.
+        #
+        # Only lines BEYOND last_read_offset are processed: the whole file is
+        # re-read every poll, and re-processing old lines would count the
+        # same transition once per poll.
         session_starts = [m.start() for m in re.finditer(r"EXPLORER \(python\) START", text)]
         prev = None
         prev_session = 0
         for match in re.finditer(
             r"t=\s*\d+s (\w+)\s+(.*?)fwd=(\d+) avoid=(\d+) steer=(\d+) "
             r"stuck=(\d+) blind=(\d+) rearX=(\d+) corner=(\d+)", text):
+            if match.start() <= last_read_offset:
+                # Already counted in a previous poll. Still update prev so the
+                # delta chain stays continuous across polls.
+                kind = match.group(1)
+                prev = (kind, int(match.group(3)), int(match.group(4)), int(match.group(9)))
+                prev_session = sum(1 for s in session_starts if s < match.start()) - 1
+                continue
             kind = match.group(1)
-            fwd, avoid, corner = int(match.group(3)), int(match.group(4)), int(match.group(8))
+            fwd, avoid, corner = int(match.group(3)), int(match.group(4)), int(match.group(9))
             session = sum(1 for s in session_starts if s < match.start()) - 1
             cur = (kind, fwd, avoid, corner)
             if prev is not None and session == prev_session:
@@ -228,6 +254,7 @@ def main():
                     events.append((now, "corner"))
             prev = cur
             prev_session = session
+        last_read_offset = len(text)
 
         # ---- live status for reboot/blind detection ----
         try:
@@ -241,7 +268,34 @@ def main():
             if baseline_boot is None:
                 baseline_boot = boot
             elif boot != baseline_boot:
-                events.append((now, "reboot"))
+                # A reboot is only real when uptime is ALSO small. The
+                # previous version counted a bootCount change alone, but a
+                # transient /status fetch failure resets baseline_boot to
+                # None and the next successful read then looks like a
+                # "change" — three fetch hiccups in 5 minutes produced a
+                # phantom reboot-storm on a robot that never rebooted
+                # (bootCount=1, uptime climbing the whole time).
+                uptime_ms = float(st.get("uptimeMs", 2**31))
+                if uptime_ms < 120000:  # under 2 minutes: genuinely fresh boot
+                    events.append((now, "reboot"))
+                    # RE-APPLY SETTINGS: the Uno's speed and servo reverted
+                    # to their compile-time defaults (250 / 90) on the
+                    # reboot. Restore the run's values immediately rather
+                    # than waiting for the next session boundary, where the
+                    # runner's drift check would eventually catch it.
+                    log(
+                        f"  REBOOT detected (bootCount {baseline_boot} -> {boot}); "
+                        f"re-applying speed={args.speed} servo={args.servo}"
+                    )
+                    try:
+                        requests.get(f"http://{args.ip}/control",
+                                     params={"var": "speed", "val": str(args.speed)},
+                                     timeout=3)
+                        requests.get(f"http://{args.ip}/control",
+                                     params={"var": "servo", "val": str(args.servo)},
+                                     timeout=3)
+                    except requests.RequestException:
+                        pass
                 baseline_boot = boot
 
             us_age = st.get("ultrasonicAgeMs", 2**31)
