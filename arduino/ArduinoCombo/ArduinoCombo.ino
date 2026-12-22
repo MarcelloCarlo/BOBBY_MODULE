@@ -57,6 +57,8 @@ constexpr uint8_t kDirBottomRight = BobbyProtocol::kBobbyDirBottomRight;
 constexpr uint8_t kDirStop = BobbyProtocol::kBobbyDirStop;
 constexpr uint8_t kDirContrarotate = BobbyProtocol::kBobbyDirContrarotate;
 constexpr uint8_t kDirClockwise = BobbyProtocol::kBobbyDirClockwise;
+constexpr uint8_t kDirSlideRight = BobbyProtocol::kBobbyDirSlideRight;
+constexpr uint8_t kDirSlideLeft = BobbyProtocol::kBobbyDirSlideLeft;
 
 constexpr uint8_t kCmdModel1 = BobbyProtocol::kBobbyCmdModel1;
 constexpr uint8_t kCmdModel2 = BobbyProtocol::kBobbyCmdModel2;
@@ -578,6 +580,12 @@ void model1_app_func(byte values)
     break;
   case kDirContrarotate:
     Motor(kDirContrarotate, speeds);
+    break;
+  case kDirSlideRight:
+    Motor(kDirSlideRight, speeds);
+    break;
+  case kDirSlideLeft:
+    Motor(kDirSlideLeft, speeds);
     break;
   default:
     Motor(kDirStop, 0);
