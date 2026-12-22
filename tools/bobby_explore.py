@@ -2711,6 +2711,66 @@ def main():
                 if us_valid:
                     last_move_us = us_median
 
+                # CRUISE MODE: when the front is WIDE open (well beyond the
+                # slow-approach range on both sensors, camera clear, no flank
+                # intrusion), drive CONTINUOUSLY in small verified increments
+                # instead of one stop-start burst. Each increment re-checks
+                # the sensors; any reading inside the avoid threshold stops
+                # the cruise immediately. This lets the robot traverse long
+                # open distances at full efficiency while keeping the same
+                # collision safety as burst mode.
+                cruise_ok = (
+                    action == "forward"
+                    and front_cm >= args.slow_approach_cm * 1.2
+                    and not side_left
+                    and not side_right
+                    and not cam_blocked
+                )
+                if cruise_ok:
+                    cruise_steps = 0
+                    while cruise_steps < 12:   # up to ~12 increments per cycle
+                        send("car", 1)
+                        time.sleep(0.25)
+                        # Mid-cruise sensor check: stop the instant anything
+                        # comes inside the avoid threshold.
+                        chk = bobby.get_status()
+                        if chk is None:
+                            break   # lost the robot: stop cruising
+                        c_us = int(chk.get("ultrasonicCm", -1))
+                        c_tof = int(chk.get("tofCm", -1))
+                        c_us_age = age_ms(chk.get("ultrasonicAgeMs"))
+                        c_tof_age = age_ms(chk.get("tofAgeMs"))
+                        c_us_ok = 0 <= c_us < 255 and 0 <= c_us_age < 1500
+                        c_tof_ok = 0 <= c_tof < 255 and 0 <= c_tof_age < 1000
+                        if (c_us_ok and c_us < args.ultrasonic_floor_cm) or (
+                            c_tof_ok and c_tof < args.ultrasonic_floor_cm
+                        ):
+                            send("car", 3)
+                            log(f"  CRUISE: stopped at us={c_us} tof={c_tof}")
+                            break
+                        if cruise_steps == 5:
+                            log("  CRUISE: open corridor, driving through")
+                        cruise_steps += 1
+                    send("car", 3)
+                    time.sleep(0.2)
+                    total_forward += 1
+                    if cruise_steps >= 12:
+                        log(f"  CRUISE: traversed {cruise_steps} increments")
+                    last_forward_escape_reset = total_corner_escapes
+                    if action == "forward":
+                        last_leave_area_reset = total_corner_escapes
+                    # Cruise frames are confirmed clear: learn from them.
+                    if band and scene_diff >= LEARNING_DIFF_MIN:
+                        model.update(
+                            "clear",
+                            band["edge_pct"],
+                            band["std"],
+                            band["mean"],
+                            band.get("canny_pct"),
+                            band.get("bimodality"),
+                        )
+                    continue
+
                 send("car", 1)
                 time.sleep(burst / 1000.0)
                 send("car", 3)
