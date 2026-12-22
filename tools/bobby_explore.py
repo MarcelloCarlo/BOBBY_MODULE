@@ -1097,6 +1097,8 @@ def main():
     p = argparse.ArgumentParser(description="Bobby camera-first explorer")
     p.add_argument("--ip", default="192.168.254.105")
     p.add_argument("--duration-min", type=int, default=20)
+    # MIN SPEED 150: the replacement motors stall below this. The web UI's
+    # slider is clamped the same way (min=150).
     p.add_argument("--speed", type=int, default=150)
     p.add_argument("--burst-ms", type=int, default=300)
     p.add_argument("--spin-ms", type=int, default=500)
@@ -1120,6 +1122,9 @@ def main():
     p.add_argument("--seed-model", default="")
     p.add_argument("--out-dir", default="")
     args = p.parse_args()
+    # Hard floor: the replacement motors stall below 150. Applies to every
+    # speed the explorer sets, including the unstuck boost and pivots.
+    args.speed = max(args.speed, 150)
 
     out_dir = Path(args.out_dir) if args.out_dir else Path.cwd() / "bobby-cam"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2092,53 +2097,73 @@ def main():
                         send("car", 3)
                         time.sleep(0.3)
 
-                    # Long turn, alternating direction per escape.
-                    turn = "2" if total_corner_escapes % 2 == 0 else "4"
-                    if status is not None and status.get("motorSpeed") is not None:
-                        # Asymmetric pivot: left/right at different speeds.
-                        if turn == "2":
-                            send("motorgroup", "5,200")   # left fast
-                            send("motorgroup", "10,90")   # right slow
-                        else:
-                            send("motorgroup", "5,90")    # left slow
-                            send("motorgroup", "10,200")  # right fast
-                    send("car", turn)
-                    time.sleep(turn_ms / 1000.0)
-                    send("car", 3)
-                    if status is not None and status.get("motorSpeed") is not None:
-                        send("motorgroup", "15,255")  # restore symmetric
-                    time.sleep(0.4)
-                    # When the front was OPEN at escape time (the
-                    # orbit-triggered case), turning alone just orbits: the
-                    # robot returns to the same spot and re-detects the same
-                    # flanks (measured 0942 session-2: 6 escapes, same spot,
-                    # zero net progress). The sensors confirmed clearance
-                    # ahead, so DRIVE OUT of the trap after the turn — but
-                    # re-verify with a fresh sensor read first: front_cm was
-                    # measured BEFORE the reverse+turn, and the heading has
-                    # changed since. The near-field camera check catches the
-                    # 0-30 cm zone the distance sensors can miss at a glance.
-                    if not (front_cm >= 0 and front_cm < args.ultrasonic_floor_cm):
+                    # TURN SEARCH: try successive turn amounts in ONE
+                    # direction until the drive-out check passes. The old
+                    # alternating-direction escape oscillated between the
+                    # same two blocked headings (measured 1012: right-turn
+                    # escape vetoed, left-turn escape vetoed, repeat —
+                    # 6 escapes, zero net progress). Within one escape the
+                    # robot keeps turning the SAME way with a growing
+                    # amount, sweeping the heading like a radar until an
+                    # open direction is found. Direction flips only between
+                    # escapes, so a persistent trap is approached from both
+                    # sides across escapes.
+                    base_turn = "2" if total_corner_escapes % 2 == 0 else "4"
+                    escaped = False
+                    for attempt in range(4):
+                        turn_amt = turn_ms * (1.0 + attempt * 0.5)
+                        if status is not None and status.get("motorSpeed") is not None:
+                            # Asymmetric pivot: outer wheels fast, inner
+                            # slow — tighter than a symmetric spin. Inner
+                            # speed stays >= 150: below that the new motors
+                            # stall and the pivot becomes a stop.
+                            if base_turn == "2":
+                                send("motorgroup", "5,200")   # left fast
+                                send("motorgroup", "10,150")  # right slow
+                            else:
+                                send("motorgroup", "5,150")   # left slow
+                                send("motorgroup", "10,200")  # right fast
+                        send("car", base_turn)
+                        time.sleep(turn_amt / 1000.0)
+                        send("car", 3)
+                        if status is not None and status.get("motorSpeed") is not None:
+                            send("motorgroup", "15,255")  # restore symmetric
+                        time.sleep(0.4)
+
+                        # Re-verify with fresh sensors before driving out:
+                        # front_cm was measured BEFORE the reverse+turn and
+                        # the heading has changed. The near-field camera
+                        # check catches the 0-30 cm zone below the band.
                         post = bobby.get_status()
                         post_us = int(post.get("ultrasonicCm", -1)) if post else -1
                         post_tof = int(post.get("tofCm", -1)) if post else -1
-                        near_blk, near_detail = near_field_blocked()
                         if (
                             post_us >= 0 and post_us < args.ultrasonic_floor_cm
                         ) or (
                             post_tof >= 0 and post_tof < args.ultrasonic_floor_cm
                         ):
                             log(
-                                f"  escape drive-out vetoed: post-turn "
-                                f"us={post_us} tof={post_tof}"
+                                f"  escape turn {attempt + 1}/4 blocked "
+                                f"(us={post_us} tof={post_tof}); turning further"
                             )
-                        elif near_blk:
-                            log(f"  escape drive-out vetoed: near field {near_detail}")
-                        else:
-                            send("car", 1)
-                            time.sleep(args.burst_ms / 1000.0)
-                            send("car", 3)
-                            time.sleep(0.2)
+                            continue
+                        near_blk, near_detail = near_field_blocked()
+                        if near_blk:
+                            log(
+                                f"  escape turn {attempt + 1}/4 near-field "
+                                f"blocked ({near_detail}); turning further"
+                            )
+                            continue
+                        # Open heading found: drive out of the trap.
+                        send("car", 1)
+                        time.sleep(args.burst_ms / 1000.0)
+                        send("car", 3)
+                        time.sleep(0.2)
+                        log(f"  escape turn {attempt + 1}/4 OPEN — drove out")
+                        escaped = True
+                        break
+                    if not escaped:
+                        log("  escape: no open heading after 4 turns; will re-assess")
                     last_corner_escape_at = total_avoid
                     total_corner_escapes += 1
                 else:
