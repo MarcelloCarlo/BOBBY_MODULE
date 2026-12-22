@@ -1660,6 +1660,8 @@ def main():
     # Corner-escape escalation: the escape level grows with consecutive
     # escapes and resets when a forward move succeeds.
     last_forward_escape_reset = 0
+    # Leave-area bias: resets when a normal (non-escape) forward succeeds.
+    last_leave_area_reset = 0
     # Trap detection: previous frame path for the learning gate, and the
     # orbit streak from place recognition.
     prev_frame_path = None
@@ -2240,6 +2242,12 @@ def main():
                 # A successful forward resets the corner-escape escalation:
                 # the previous escape worked, so the next trap starts gentle.
                 last_forward_escape_reset = total_corner_escapes
+                # Sustained progress also resets the leave-area bias: the
+                # robot is genuinely exploring again, not circling back.
+                # Only forwards OUTSIDE the escape's own drive-out count —
+                # those are part of the escape, not progress away from it.
+                if action == "forward":
+                    last_leave_area_reset = total_corner_escapes
 
                 # LEARN: the PRE-MOVE band is a confirmed "clear" example —
                 # both distance sensors reported open floor, the camera did
@@ -2415,10 +2423,14 @@ def main():
                 # because the previous amount demonstrably did not clear the
                 # trap. The streak resets once a forward move succeeds.
                 #
-                # The turn uses the per-motor-group command for an
-                # asymmetric pivot when the firmware supports it: outer
-                # wheels fast, inner wheels slow turns tighter than a
-                # symmetric spin at the same speed.
+                # LEAVE-AREA BIAS: the 1257/1320/1330 runs showed the robot
+                # escaping a tight spot correctly, then navigating straight
+                # back into it — 6 escapes in 5 minutes, all in the same
+                # corner, until the supervisor intervened. The escape itself
+                # works; the problem is it only moves ~250 ms away. When
+                # escapes keep firing without sustained forward progress
+                # between them, the drive-out becomes a LONG burst (4x) so
+                # the robot actually leaves the area. Progress resets it.
                 corner_trapped = (
                     total_rear_blocked >= 6
                     and (total_avoid - last_corner_escape_at) >= 6
@@ -2429,6 +2441,11 @@ def main():
                     escape_level = min(total_corner_escapes - last_forward_escape_reset, 5)
                     reverse_ms = 900 + escape_level * 600   # 0.9s .. 3.9s
                     turn_ms = args.spin_ms * (4.0 + escape_level * 1.5)  # wider each time
+                    # Leave-area: 3+ escapes without sustained progress
+                    # between them means the robot keeps returning to the
+                    # same spot. Drive out 4x the normal burst.
+                    leave_area = (total_corner_escapes - last_leave_area_reset) >= 3
+                    drive_out_ms = args.burst_ms * (4.0 if leave_area else 1.0)
 
                     log(
                         f"  CORNER TRAP: {total_rear_blocked} refused reverses; "
@@ -2545,9 +2562,21 @@ def main():
                                 f"blocked ({near_detail}); turning further"
                             )
                             continue
-                        # Open heading found: drive out of the trap.
+                        # Open heading found: drive out of the trap. In
+                        # leave-area mode this is a LONG burst — the point
+                        # is to get away from the spot that keeps trapping
+                        # the robot, not to stop 250 ms later and wander
+                        # back. The sensors verified the heading is open;
+                        # the next cycle re-checks and stops if needed.
+                        if leave_area:
+                            log(
+                                f"  escape turn {attempt + 1}/4 OPEN — "
+                                f"LEAVE-AREA drive {int(drive_out_ms)}ms"
+                            )
+                        else:
+                            log(f"  escape turn {attempt + 1}/4 OPEN — drove out")
                         send("car", 1)
-                        time.sleep(args.burst_ms / 1000.0)
+                        time.sleep(drive_out_ms / 1000.0)
                         send("car", 3)
                         time.sleep(0.2)
                         log(f"  escape turn {attempt + 1}/4 OPEN — drove out")
