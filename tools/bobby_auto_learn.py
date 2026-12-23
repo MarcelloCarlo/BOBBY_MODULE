@@ -61,6 +61,9 @@ def main():
     p.add_argument("--conservative", action="store_true",
                    help="reject aggressive LLM strategies in each explorer session")
     args = p.parse_args()
+    # Hard floor: the replacement motors stall below 150. Applies to every
+    # speed this runner re-applies (startup, drift correction, cleanup).
+    args.speed = max(args.speed, 150)
 
     repo_root = Path(__file__).resolve().parent.parent
     venv_python = repo_root / ".venv" / "bin/python"
@@ -217,7 +220,13 @@ def main():
                     cmd,
                     capture_output=True,
                     text=True,
-                    timeout=this_session * 60 + 120,
+                    # The buffer must cover the post-run sequence: map
+                    # render, VLM map reading (up to ~240 s on CPU), and
+                    # return-to-home with SIFT verification. A tight buffer
+                    # kills the explorer mid-cleanup and the artifacts are
+                    # lost (measured 1416-demo: timeout fired during the
+                    # map phase, map.png never written).
+                    timeout=this_session * 60 + 420,
                 )
                 if result.stdout:
                     for line in result.stdout.splitlines():

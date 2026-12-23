@@ -29,7 +29,7 @@ in `tools/bobby_explore.py` (`ROBOT_LENGTH_CM` / `ROBOT_WIDTH_CM` /
 |---|---|---|
 | **ESP32-CAM** (AI-Thinker clone, ME Electronics) | Camera, WiFi, HTTP server, sensor fusion | `5.2_ESP32Cam_WIFI_Web.ino` |
 | **Arduino Uno** | Motors, servo, ultrasonic, LCD, iToF, flash LED | `arduino/ArduinoCombo/ArduinoCombo.ino` |
-| **Raspberry Pi Pico H** | Microphone, (future: LCD, iToF ×2) | `pico/bobby_pico/bobby_pico.ino` |
+| **Raspberry Pi Pico H** (To Be added) | Microphone, (future: LCD, iToF ×2) | `pico/bobby_pico/bobby_pico.ino` |
 
 ---
 
@@ -169,7 +169,7 @@ I2C addresses: **LCD 0x27**, **iToF 0x29**.
 
 ---
 
-## Raspberry Pi Pico H
+## Raspberry Pi Pico H (Not being implemented yet)
 
 | Pico pin | Physical pin | Signal | Connects to |
 |---|---|---|---|

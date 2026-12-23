@@ -878,6 +878,64 @@ HOME_TURN_TOLERANCE_DEG = 15.0
 HOME_SIFT_INLIERS = 15
 
 
+# Coverage bias: world sectors (1 m cells) visited by the robot. When the
+# ladder picks a turn direction, prefer the side whose sector is less
+# visited — systematic coverage instead of re-covering the same ground
+# (measured 1500-gemma: constant PLACE-revisited lines, the robot orbited
+# familiar ground while unmapped room stayed unmapped).
+COVERAGE_CELL_M = 1.0
+
+
+class CoverageTracker:
+    """Visited-sector grid over the world, from the occupancy-map pose.
+
+    The pose is dead-reckoned (drifts), so sectors are coarse (1 m) and
+    the bias is SOFT: it only breaks ties and picks turn directions, it
+    never vetoes a safety decision. A drifted sector map still biases
+    turns usefully — 'somewhere new' beats 'exactly where I have not
+    been'.
+    """
+
+    def __init__(self, log):
+        self.log = log
+        self.visited = {}   # (cell_x, cell_y) -> visit count
+
+    def update(self, occ_map):
+        """Record the current pose's sector. Returns the sector key."""
+        cx = int(math.floor(occ_map.pose_x / COVERAGE_CELL_M))
+        cy = int(math.floor(occ_map.pose_y / COVERAGE_CELL_M))
+        key = (cx, cy)
+        self.visited[key] = self.visited.get(key, 0) + 1
+        return key
+
+    def visits_at(self, x_m, y_m):
+        """Visit count of the sector containing a world point."""
+        key = (
+            int(math.floor(x_m / COVERAGE_CELL_M)),
+            int(math.floor(y_m / COVERAGE_CELL_M)),
+        )
+        return self.visited.get(key, 0)
+
+    def prefer_left(self, occ_map):
+        """True when the sector 60cm to the LEFT of the pose is less
+        visited than the one 60cm to the RIGHT. Used to bias turn
+        decisions; returns None when both are equally (un)visited."""
+        rad = math.radians(occ_map.pose_heading)
+        # +y is left of heading; sample a point 60cm to each side.
+        lx = occ_map.pose_x + math.sin(rad) * 0.6
+        ly = occ_map.pose_y + math.cos(rad) * 0.6
+        rx = occ_map.pose_x - math.sin(rad) * 0.6
+        ry = occ_map.pose_y - math.cos(rad) * 0.6
+        lv = self.visits_at(lx, ly)
+        rv = self.visits_at(rx, ry)
+        if lv == rv:
+            return None
+        return lv < rv
+
+    def describe(self):
+        return f"{len(self.visited)} sectors visited"
+
+
 class OccupancyMap:
     """Sparse occupancy grid built from odometry pose + sensor rays.
 
@@ -1092,6 +1150,14 @@ class SceneAnalyzer:
         self.last_analyze = 0.0
         self.available = False
         self.last_description = ""
+        # Background analysis: the VLM takes ~20-160 s per frame on CPU.
+        # Calling it inline stalls the explorer's decision loop (measured
+        # 1430-demo2: 3 decision cycles in 10 min with inline calls vs 14
+        # without). The request runs in a daemon thread; the loop polls
+        # the result and never blocks.
+        self._thread = None
+        self._pending_path = None
+        self._result = None
         try:
             import requests as _r
 
@@ -1100,15 +1166,8 @@ class SceneAnalyzer:
         except Exception:
             pass
 
-    def maybe_analyze(self, frame_path, now):
-        """Analyze the frame when the interval has elapsed. Returns the
-        description or None. Never raises; a failed analysis just skips
-        this cycle."""
-        if not self.available or frame_path is None:
-            return None
-        if now - self.last_analyze < self.interval:
-            return None
-        self.last_analyze = now
+    def _analyze_async(self, frame_path, prompt):
+        """Run the VLM request off-thread; store the result."""
         try:
             import base64 as _b64
 
@@ -1120,15 +1179,7 @@ class SceneAnalyzer:
                 "http://localhost:11434/api/generate",
                 json={
                     "model": self.model,
-                    # Short and direct: long instructions make the model
-                    # burn its token budget on thinking before answering
-                    # (measured 2026-12-23: the "describe in ONE short
-                    # sentence..." phrasing hit done_reason=length with
-                    # empty content; this phrasing answers directly).
-                    "prompt": (
-                        "What do you see in this image? "
-                        "Answer in one short sentence."
-                    ),
+                    "prompt": prompt,
                     "images": [img_b64],
                     "stream": False,
                     "think": False,
@@ -1136,16 +1187,108 @@ class SceneAnalyzer:
                     # vision encoder (ErrorDeviceLost); CPU is stable.
                     "options": {
                         "temperature": 0.2,
-                        "num_predict": 250,
+                        "num_predict": 400,
                         "num_gpu": 0,
                     },
                 },
-                timeout=180,
+                timeout=240,
             )
             r.raise_for_status()
             text = r.json().get("response", "").strip()
             if text and len(text) < 400:
                 self.last_description = text
+                self._result = text
+        except Exception:
+            pass
+        finally:
+            self._thread = None
+
+    def maybe_analyze(self, frame_path, now):
+        """Start a background analysis when the interval has elapsed, and
+        return the freshest completed description (or None).
+
+        The frame is COPIED to a stable path first: the caller deletes or
+        renames the live frame after the cycle, which would break an
+        in-flight request reading it.
+        """
+        if not self.available or frame_path is None:
+            return None
+        # Collect any finished background result: exactly once, and only
+        # if this round's analysis actually produced one (a failed round
+        # must NOT re-serve the previous round's stale description).
+        result = None
+        if self._thread is None and self._pending_path is not None:
+            result = self._result
+            self._result = None
+            self._pending_path = None
+        # Start a new analysis when idle and the interval has elapsed.
+        if self._thread is None and now - self.last_analyze >= self.interval:
+            import shutil as _shutil
+
+            frame_path = Path(frame_path)
+            stable = frame_path.parent / "tmp-vision.jpg"
+            try:
+                _shutil.copyfile(frame_path, stable)
+            except OSError:
+                return result
+            self.last_analyze = now
+            self._pending_path = stable
+            import threading as _threading
+
+            self._thread = _threading.Thread(
+                target=self._analyze_async,
+                args=(stable, "What do you see in this image? "
+                              "Answer in one short sentence."),
+                daemon=True,
+            )
+            self._thread.start()
+        return result
+
+    def analyze_map(self, map_path, pose_summary):
+        """Ask the VLM to read the rendered occupancy map.
+
+        The map legend: black=wall, white=free floor, gray=unexplored,
+        red rectangle=robot footprint (oriented along heading), green=home.
+        Returns a one-sentence spatial assessment, or None on failure.
+
+        PROMPT CALIBRATION (measured 2026-12-23): a long legend-heavy
+        prompt sends the model into an unterminated thinking loop
+        (done_reason=length, empty content). The compact legend phrasing
+        answers directly in ~18 s with correct spatial readings ("the
+        robot is to the right of home").
+        """
+        if not self.available or map_path is None:
+            return None
+        try:
+            import base64 as _b64
+
+            import requests as _r
+
+            with open(map_path, "rb") as f:
+                img_b64 = _b64.b64encode(f.read()).decode()
+            r = _r.post(
+                "http://localhost:11434/api/generate",
+                json={
+                    "model": self.model,
+                    "prompt": (
+                        "Robot map: red=robot, green=home, black=wall, "
+                        "white=free. Where is the robot relative to home? "
+                        "One sentence."
+                    ),
+                    "images": [img_b64],
+                    "stream": False,
+                    "think": False,
+                    "options": {
+                        "temperature": 0.2,
+                        "num_predict": 400,
+                        "num_gpu": 0,
+                    },
+                },
+                timeout=240,
+            )
+            r.raise_for_status()
+            text = r.json().get("response", "").strip()
+            if text and len(text) < 400:
                 return text
         except Exception:
             pass
@@ -1235,11 +1378,16 @@ class SiftPlaceRecognizer:
         self.log = log
         self.history = []       # [(kp, des, timestamp)]
         self.visit_counts = []  # parallel: how many times each place seen
+        # Loop closure: pose recorded when each place was FIRST seen, in
+        # lockstep with history. On a revisit the stored pose re-anchors
+        # the drifting dead-reckoned estimate.
+        self.poses = []
+        self.last_matched_pose = None
         if HAS_CV2:
             self.sift = cv2.SIFT_create(nfeatures=150)
             self.bf = cv2.BFMatcher()
 
-    def seen_before(self, frame_path):
+    def seen_before(self, frame_path, pose=None):
         """Returns (place_id or None, match_count)."""
         if not HAS_CV2 or frame_path is None:
             return None, 0
@@ -1276,15 +1424,20 @@ class SiftPlaceRecognizer:
                     best_place = idx
 
             matched_place = None
+            self.last_matched_pose = None
             if best_place is not None and best_inliers >= 12:
                 self.visit_counts[best_place] += 1
                 matched_place = best_place
+                if best_place < len(self.poses):
+                    self.last_matched_pose = self.poses[best_place]
 
             self.history.append((kp, des, time.monotonic()))
             self.visit_counts.append(1)
+            self.poses.append(pose)
             if len(self.history) > 12:
                 self.history.pop(0)
                 self.visit_counts.pop(0)
+                self.poses.pop(0)
             return matched_place, best_inliers
         except cv2.error:
             return None, 0
@@ -2373,7 +2526,7 @@ def main():
                    help="seconds between strategy consultations")
     p.add_argument("--llm-greetings", default="",
                    help="Ollama model tag for generating greeting variety "
-                        "(e.g. qwen3:30b); empty = canned greetings only")
+                        "(e.g. gemma3:12b); empty = canned greetings only")
     p.add_argument("--llm-vision", default="",
                    help="Ollama VLM tag for periodic scene description "
                         "(e.g. qwen3-vl:30b); empty = off. Uses /api/generate "
@@ -2425,7 +2578,7 @@ def main():
     gap_finder = GapFinder(log)
     subject_tracker = SubjectTracker(log)
     occ_map = OccupancyMap(log)
-    home_nav = HomeNavigator(log, advisor if args.llm_strategy else None)
+    coverage = CoverageTracker(log)
     scene_analyzer = None
     if args.llm_vision:
         scene_analyzer = SceneAnalyzer(args.llm_vision, log)
@@ -2442,6 +2595,8 @@ def main():
                 f"every {args.strategy_interval_sec:.0f}s)")
     else:
         advisor = None
+    # After the advisor: homing uses it for plan verification.
+    home_nav = HomeNavigator(log, advisor if args.llm_strategy else None)
     if greeter.available:
         log("object detection: on (YOLOv8n)")
     else:
@@ -3267,11 +3422,33 @@ def main():
             # Occupancy map: integrate the frame transition into the pose,
             # then cast a ray from the freshest valid distance reading.
             occ_map.integrate_pose(rot_deg, odometer.last_forward_flow * 0.4)
+            # Coverage: record the sector the robot is now in.
+            coverage.update(occ_map)
             # SIFT place recognition: geometrically-verified re-entry
             # detection. A repeat visit is strong evidence for the
             # leave-area decision and the LLM summary.
             if frame:
-                place_id, inliers = sift_recognizer.seen_before(frame)
+                place_id, inliers = sift_recognizer.seen_before(
+                    frame, pose=(occ_map.pose_x, occ_map.pose_y, occ_map.pose_heading)
+                )
+                # LOOP CLOSURE: a SIFT-verified revisit means the robot is
+                # physically back at a known place. The stored pose from
+                # when that place was first seen is better ground truth
+                # than the accumulated dead-reckoning — re-anchor to it,
+                # bounding the drift that broke cross-session homing.
+                if (
+                    sift_recognizer.last_matched_pose is not None
+                    and inliers >= 20
+                ):
+                    mx, my, mh = sift_recognizer.last_matched_pose
+                    if abs(occ_map.pose_x - mx) > 0.05 or abs(occ_map.pose_y - my) > 0.05:
+                        log(
+                            f"  LOOP CLOSURE: re-anchoring pose "
+                            f"({occ_map.pose_x:+.2f},{occ_map.pose_y:+.2f}) -> "
+                            f"({mx:+.2f},{my:+.2f}) [{inliers} inliers]"
+                        )
+                        occ_map.pose_x, occ_map.pose_y = mx, my
+                        occ_map.pose_heading = mh
                 if place_id is not None:
                     visits = sift_recognizer.visit_counts[place_id]
                     if visits == 2:  # log only the first re-entry
@@ -3351,6 +3528,10 @@ def main():
                     f"front sensors us={status.get('ultrasonicCm', '?') if status else '?'}cm "
                     f"tof={status.get('tofCm', '?') if status else '?'}cm"
                 )
+                # Dead-reckoned pose from the occupancy map: gives the
+                # strategy LLM spatial context ("I am 2m from home").
+                scene_bits.append(f"pose {occ_map.describe()}")
+                scene_bits.append(f"coverage {coverage.describe()}")
                 stats_line = (
                     f"forwards={total_forward} avoids={total_avoid} "
                     f"escapes={total_corner_escapes} revisits="
@@ -4258,6 +4439,8 @@ def main():
                     # instead of the blind parity flip. Falls back to the
                     # parity flip when the frame is unusable or balanced.
                     base_turn = "2" if total_corner_escapes % 2 == 0 else "4"
+                    # Coverage bias: prefer turning toward less-visited
+                    # sectors when the escape planner has no opinion.
                     if frame is not None:
                         plan_dir, plan_detail = escape_planner.plan(frame, floor_hist)
                         if plan_dir == "L":
@@ -4266,6 +4449,12 @@ def main():
                         elif plan_dir == "R":
                             base_turn = "2"
                             log(f"  escape plan: turn right ({plan_detail})")
+                        else:
+                            prefer_left = coverage.prefer_left(occ_map)
+                            if prefer_left is True:
+                                base_turn = "4"
+                            elif prefer_left is False:
+                                base_turn = "2"
                     escaped = False
                     for attempt in range(4):
                         turn_amt = turn_ms * (1.0 + attempt * 0.5)
@@ -4363,10 +4552,19 @@ def main():
                     total_corner_escapes += 1
                 else:
                     # Alternate turn direction and arc/spin so a corner is not
-                    # always taken the same way.
-                    use_arc = total_avoid % 2 == 1
-                    if use_arc:
+                    # always taken the same way — but bias the direction
+                    # toward less-visited coverage sectors when they differ,
+                    # so avoids accumulate into exploration rather than
+                    # orbiting familiar ground.
+                    prefer_left = coverage.prefer_left(occ_map)
+                    if prefer_left is True:
+                        use_arc, arc = True, "4"
+                    elif prefer_left is False:
+                        use_arc, arc = True, "2"
+                    else:
+                        use_arc = total_avoid % 2 == 1
                         arc = "2" if total_avoid % 4 == 1 else "4"
+                    if use_arc:
                         send("car", arc)
                         time.sleep(args.spin_ms * 1.4 / 1000.0)
                     else:
@@ -4448,10 +4646,27 @@ def main():
         # ---- OCCUPANCY MAP ----
         # Save the map built during the run (pose + sensor rays).
         map_path = out_dir / "map.png"
-        if occ_map.save_png(map_path):
-            log(f"  MAP: saved {map_path.name} ({occ_map.describe()})")
+        map_saved = occ_map.save_png(map_path)
+        if map_saved:
+            log(
+                f"  MAP: saved {map_path.name} ({occ_map.describe()}; "
+                f"{coverage.describe()})"
+            )
         else:
             log("  MAP: could not render (no cv2 or empty grid)")
+
+        # ---- VLM MAP READING ----
+        # The vision model reads the rendered map and reports the robot's
+        # situation spatially. Logged as evidence, and fed into the homing
+        # plan verification so the text LLM vetoes homing when the map
+        # shows the path home is blocked.
+        map_assessment = None
+        if scene_analyzer is not None and map_saved:
+            map_assessment = scene_analyzer.analyze_map(map_path, occ_map.describe())
+            if map_assessment:
+                log(f"  MAP (vlm): {map_assessment}")
+            else:
+                log("  MAP (vlm): analysis unavailable")
 
         # ---- RETURN TO HOME ----
         # Dead-reckon back to the start pose, then verify with SIFT.
@@ -4465,21 +4680,29 @@ def main():
                 f"drive {plan['distance_m']:.2f}m "
                 f"(bearing {plan['bearing_deg']:+.0f}deg)"
             )
-            # LLM verification of the plan.
+            # LLM verification of the plan. Short drives skip the veto:
+            # below 30cm the SIFT verification alone is the safeguard, and
+            # the LLM veto added nothing but false rejections (measured
+            # 1500-gemma: a 0.14m return was vetoed despite being safe).
             proceed = True
             if (
                 home_nav.advisor is not None
                 and home_nav.advisor.available
-                and plan["distance_m"] > 0.05
+                and plan["distance_m"] > 0.30
             ):
                 try:
                     import requests as _r
 
+                    map_context = (
+                        f" VLM map reading: {map_assessment}."
+                        if map_assessment
+                        else ""
+                    )
                     prompt = (
                         f"Robot homing plan check. The robot's odometry "
                         f"computed: turn {plan['turn_deg']:+.0f} degrees, then "
                         f"drive {plan['distance_m']:.2f} m to return to its "
-                        f"start position. Pose: {occ_map.describe()}. "
+                        f"start position. Pose: {occ_map.describe()}.{map_context} "
                         f"Reply yes if the plan is safe to execute, or no."
                     )
                     if args.llm_strategy.startswith("qwen3"):

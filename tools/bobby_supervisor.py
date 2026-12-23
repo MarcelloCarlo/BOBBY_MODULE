@@ -102,9 +102,11 @@ def main():
                    help="on trigger, hand off to the local LLM agent "
                         "(tools/bobby_llm.py) instead of exiting. Requires "
                         "Ollama running locally.")
-    p.add_argument("--llm-model", default="qwen3:30b",
+    p.add_argument("--llm-model", default="gemma3:12b",
                    help="Ollama model tag for the LLM agent")
     args = p.parse_args()
+    # Hard floor: the replacement motors stall below 150.
+    args.speed = max(args.speed, 150)
 
     run_dir = Path(args.run_dir)
     cam_log = run_dir / "cam.log"

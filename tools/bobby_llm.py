@@ -34,7 +34,7 @@ USAGE
 REQUIREMENTS
   Ollama running locally: https://ollama.com
     winget install Ollama.Ollama
-    ollama pull qwen3:30b
+    ollama pull gemma3:12b
 """
 
 import argparse
@@ -54,7 +54,7 @@ sys.path.insert(0, str(REPO_ROOT / "tools"))
 from bobby_explore import measure_floor_band, FloorMapper, WallOrientation, MotionDetector  # noqa: E402
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
-DEFAULT_MODEL = "qwen3:30b"
+DEFAULT_MODEL = "gemma3:12b"
 # Generous timeout: a 1B model on an old CPU can take 20-30 s for a
 # structured answer. The robot is STOPPED while the LLM thinks, so this
 # is safe.

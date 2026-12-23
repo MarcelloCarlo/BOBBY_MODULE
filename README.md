@@ -30,23 +30,26 @@ Use `.venv/bin/python` if you do not activate the environment.
 
 ### Optional: local LLM interventions
 
-Install [Ollama](https://ollama.com/download) and pull the default model:
+Install [Ollama](https://ollama.com/download) and pull the models:
 
 ```sh
-ollama pull qwen3:30b
+ollama pull gemma3:12b        # text: strategy, greetings, interventions (8.2 GB)
+ollama pull qwen3-vl:30b      # vision: frame + map reading (19 GB, loaded on demand)
 ```
 
-The supervisor and intervention agent use `qwen3:30b` by default. It requires
-about 19 GB of model storage and runs on CPU when no supported GPU is available;
-CPU inference can be slower. Run the supervisor with `--llm` to hand off a
-stuck-robot intervention to the local model.
+The supervisor and intervention agent use `gemma3:12b` by default. It is
+natively multimodal-capable but its vision path is broken in current
+Ollama builds (template bug), so text jobs run on Gemma and vision jobs
+run on `qwen3-vl:30b`, which loads only when a frame or map analysis is
+requested. Run the supervisor with `--llm` to hand off a stuck-robot
+intervention to the local model.
 
 For ongoing strategy advice during exploration, add
-`--llm-strategy qwen3:30b`. The LLM receives measured scene and sensor
+`--llm-strategy gemma3:12b`. The LLM receives measured scene and sensor
 summaries, not raw camera frames. Add `--conservative` to reject its
 aggressive strategy and retain cautious thresholds.
 
-For greeting variety, add `--llm-greetings qwen3:30b`: the local model
+For greeting variety, add `--llm-greetings gemma3:12b`: the local model
 writes a fresh line when Bobby meets a person or pet, falling back to the
 canned pool when Ollama is unreachable or slow.
 
@@ -89,7 +92,7 @@ python tools/bobby_auto_learn.py --ip 192.168.254.105 \
   --slow-approach-cm 100 \
   --sweep-every-moves 4 \
   --seed-model runs/2026-12-22-2358/learn.json \
-  --llm-strategy qwen3:30b
+  --llm-strategy gemma3:12b
 ```
 
 | Parameter | Meaning |
@@ -115,7 +118,7 @@ python tools/bobby_supervisor.py --run-dir runs/2026-12-22-2358 \
   --ip 192.168.254.105 \
   --speed 150 \
   --servo 42 \
-  --llm --llm-model qwen3:30b
+  --llm --llm-model gemma3:12b
 ```
 
 The supervisor watches the run's log and `/status`. On a trigger
@@ -138,8 +141,8 @@ The LLM layer needs [Ollama](https://ollama.com) running locally.
 **Pull the models** (same on every platform):
 
 ```bash
-ollama pull qwen3:30b        # text: strategy, greetings, interventions
-ollama pull qwen3-vl:30b     # vision: periodic scene description
+ollama pull gemma3:12b        # text: strategy, greetings, interventions
+ollama pull qwen3-vl:30b      # vision: periodic scene description
 ```
 
 **Keep the model permanently loaded** (no cold-start delay on
@@ -345,6 +348,11 @@ Additional OpenCV layers active during live runs:
   valid distance reading casts a ray (free cells along it, occupied at the
   endpoint). Rendered to `map.png` at run end: black=wall, white=free,
   gray=unknown, red=robot, green=start.
+- **Coverage-biased exploration** — the world is divided into 1 m
+  sectors; turn decisions (avoid arcs, corner escapes) prefer the side
+  whose sector is less visited, so the robot systematically covers the
+  room instead of re-covering familiar ground. The bias is soft: safety
+  decisions always win.
 - **Return to home** (`--return-home`) — after the run, the robot
   dead-reckons back to its start pose (turn to bearing, drive the
   estimated distance in obstacle-checked bursts), then verifies arrival
