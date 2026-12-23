@@ -36,21 +36,126 @@ python -c "import requests; print(requests.get('http://192.168.254.105/status', 
 
 You should see JSON with `ultrasonicCm`, `tofCm`, `rssi`, and friends.
 
-### 4. Run a learning session
+## Live run setup (recommended)
 
-One 10-minute exploration session:
+A live run is three processes working together: the **runner** chains
+exploration sessions, the **supervisor** watches for stuck situations and
+hands off to the **local LLM** when the scripted escapes cannot solve them.
+Start them in this order.
+
+### 1. Start the runner
 
 ```powershell
-python tools/bobby_explore.py --ip 192.168.254.105 --duration-min 10 --speed 150
+python tools/bobby_auto_learn.py --ip 192.168.254.105 `
+  --total-hours 0.5 `
+  --session-minutes 10 `
+  --speed 150 `
+  --burst-ms 150 `
+  --spin-ms 450 `
+  --reverse-ms 300 `
+  --ultrasonic-floor-cm 60 `
+  --slow-approach-cm 100 `
+  --sweep-every-moves 4 `
+  --seed-model runs/2026-12-22-2358/learn.json `
+  --llm-strategy qwen2.5:1.5b
 ```
 
-Chained sessions with health checks and auto-recovery (recommended):
+| Parameter | Meaning |
+|---|---|
+| `--total-hours 0.5` | Total run length (30 min here) |
+| `--session-minutes 10` | Each session runs this long, then restarts fresh |
+| `--speed 150` | Motor PWM floor — never go below 150 (motors stall) |
+| `--burst-ms 150` | Forward pulse length before re-checking sensors |
+| `--ultrasonic-floor-cm 60` | Hard stop distance (turn away earlier = fewer collisions) |
+| `--slow-approach-cm 100` | Inside this range the burst is halved |
+| `--seed-model` | Continue learning from a previous run's model |
+| `--llm-strategy` | Enable the LLM strategy advisor (needs Ollama) |
+
+The run folder is created as `runs/<date>-<time>/` — note its name for the
+supervisor.
+
+### 2. Start the supervisor
+
+In a second terminal:
 
 ```powershell
-python tools/bobby_auto_learn.py --ip 192.168.254.105 --total-hours 2 --speed 150
+python tools/bobby_supervisor.py --run-dir runs/2026-12-22-2358 `
+  --ip 192.168.254.105 `
+  --speed 150 `
+  --servo 42 `
+  --llm --llm-model qwen2.5:1.5b
 ```
 
-Stop with `Ctrl+C` — the robot is commanded to stop in the cleanup path.
+The supervisor watches the run's log and `/status`. On a trigger
+(avoid-loop, no-progress, blind sensors, reboot storm, corner-orbit) it
+stops the robot, kills the runner, writes `INTERVENTION.md` with the
+evidence, and — with `--llm` — hands off to the local LLM agent instead of
+waiting for a human.
+
+### 3. Local LLM (Ollama) — install once
+
+The LLM layer needs [Ollama](https://ollama.com) running locally:
+
+```powershell
+winget install Ollama.Ollama
+ollama pull qwen2.5:1.5b
+```
+
+Keep the model permanently loaded (no cold-start delay on interventions):
+
+```powershell
+# set the env var, then restart the Ollama service
+[Environment]::SetEnvironmentVariable("OLLAMA_KEEP_ALIVE", "-1", "User")
+```
+
+Verify it's serving:
+
+```powershell
+curl http://localhost:11434/api/version
+```
+
+The LLM is used at two timescales:
+- **Strategy advisor** (every ~20 s): picks the behavior mode — explore,
+  cautious, aggressive, leave_area, wait — which shifts decision-ladder
+  parameters. The scripted reflexes keep realtime control of the wheels.
+- **Intervention agent** (on supervisor trigger): reads the evidence
+  (status, measured frame features, log tail), decides an escape plan,
+  executes it over HTTP, verifies clearance improved, retries once if not,
+  and restarts the run.
+
+Both degrade gracefully: without Ollama the explorer runs computed-only
+strategies and the supervisor writes `INTERVENTION.md` for a human instead.
+
+### 4. Watch the run
+
+```powershell
+Get-Content runs/2026-12-22-2358/cam.log -Tail 20 -Wait
+```
+
+Key log lines to look for:
+
+| Log line | Meaning |
+|---|---|
+| `STARTUP SURVEY: rotating full circle` | Pre-run map of every heading |
+| `initial strategy: <word>` | LLM-verified starting mode |
+| `STRATEGY: a -> b` | Strategy changed with the situation |
+| `CRUISE tight: creeping through gap` | Continuous traversal in tight spaces |
+| `CRUISE: open corridor, driving through` | Long-distance traversal |
+| `MOTOR PROTECTION: cooldown` | Stalled chassis; driver cooling |
+| `SWEEP ESCAPE: best heading at Ndeg` | Rotate-and-analyze escape |
+| `LLM reason: ...` | The local model's escape decision |
+
+The LCD shows `AI MODE: <state>` on row 1 and the forward/avoid counters
+(or a greeting) on row 2.
+
+### 5. Stop everything
+
+`Ctrl+C` the runner and supervisor. The cleanup path commands the robot to
+stop. If the robot is unresponsive, stop it directly:
+
+```powershell
+curl "http://192.168.254.105/control?var=car&val=3"
+```
 
 ## Conservative settings for new motors
 
@@ -95,15 +200,26 @@ The decision ladder, in priority order:
 
 ```mermaid
 graph TD
-    A[tof < 50cm] -->|primary sensor| B[avoid]
-    C[us < 50cm] -->|secondary| B
-    D[camera says blocked] -->|veto: absorbing obstacles| B
-    E[both 255 + cam clear] -->|no echo is not clear| F[probe: creep]
-    G[tof absent + us 255] --> F
-    H[else] --> I[forward]
-    I -->|side intruded| J[steer away]
-    I -->|no movement x4| K[unstuck: escalating escapes]
+    A[motor cooldown active] -->|stalled: driver cooling| B[cooldown: camera analysis only]
+    C[LLM strategy: wait] -->|person/pet present| D[wait]
+    E[tof < floor] -->|primary sensor| F[avoid]
+    G[us < floor] -->|secondary| F
+    H[camera says blocked] -->|veto: absorbing obstacles| F
+    I[both 255 + cam clear] -->|no echo is not clear| J[probe: creep]
+    K[tof absent + us 255] --> J
+    L[else] --> M[forward]
+    M -->|front wide open| N[cruise: continuous traversal]
+    M -->|one flank shadowed| O[tight cruise: creep through gap]
+    M -->|side intruded| P[steer away]
+    M -->|no movement x4| Q[unstuck: escalating escapes]
+    F -->|6 refused reverses| R[corner escape: turn search]
+    R -->|4 turns fail| S[sweep escape: full-circle analysis]
 ```
+
+Before the first move, a **startup survey** rotates a full circle analyzing
+every heading (sensors + camera), seeds the model with confirmed obstacle
+samples, sets the initial strategy, and aims the first move at the most
+open direction.
 
 The camera classifier is nearest-centroid over learned features:
 
@@ -116,21 +232,53 @@ The camera classifier is nearest-centroid over learned features:
 | bimodality *(OpenCV)* | low (one population) | high (silhouette splits histogram) |
 
 Every avoid/confirm updates the clusters, so the robot adapts to the actual
-room and lighting rather than fixed thresholds.
+room and lighting rather than fixed thresholds. A stale model (learned in a
+different lighting) is automatically re-based onto the calibration floor at
+startup; when the clusters converge (visually homogeneous scene), camera
+vetoes are suppressed and the distance sensors rule.
+
+## Safety systems
+
+| System | Trigger | Response |
+|---|---|---|
+| Motor stall protection | 3 commanded maneuvers with no movement | 20 s no-motor cooldown; camera analysis continues |
+| Rear safety | Flank shadowed + front clear | Reverse refused (rear is unobserved) |
+| Pulsed reverses | Always | 300 ms pulses with stops — no momentum buildup |
+| Speed floor | Always | Never below 150 (motors stall below it) |
+| Stuck-ToF detector | 10 identical ToF readings while us varies | ToF ignored, us + camera rule |
+| Separation gate | Model clusters converged | Camera vetoes suppressed |
+| Moving-obstacle wait | ≥8% band motion while stationary | Wait 3 s (person/pet will move on) |
+| Supervisor | Avoid-loop, no-progress, blind, reboot storm, corner-orbit | Stop, evidence, LLM intervention |
 
 ## Run artifacts
 
 Each run writes to `runs/<date>-<time>/` (gitignored):
 
 ```
-runs/2026-12-21-2154/
-  auto.log      runner log: sessions, health checks, recovery
-  cam.log       explorer log: every action and model snapshot
-  learn.json    the learned model — seed future runs from this
-  frames/       saved JPEGs (one per 15 s + every avoid)
+runs/2026-12-22-2358/
+  auto.log             runner log: sessions, health checks, recovery
+  cam.log              explorer log: every action and model snapshot
+  learn.json           the learned model — seed future runs from this
+  frames/              saved JPEGs (one per 15 s + every avoid)
+  INTERVENTION.md      supervisor evidence when a trigger fired
+  LLM-INTERVENTION.md  the local LLM's escape decision record
 ```
 
 See [runs/README.md](runs/README.md) for the full layout and log format.
+
+## Keeping the history compact
+
+The learning data (`learn.json`) is tiny (~0.3 KB per run), but saved frames
+bloat quickly. Prune old runs while keeping every learning snapshot:
+
+```powershell
+python tools/bobby_compact.py             # dry run: shows what would happen
+python tools/bobby_compact.py --apply     # execute
+```
+
+Runs older than 3 days get frames pruned; older than 14 days get zipped.
+`learn.json`, logs, and intervention evidence are always kept. Safe to
+schedule weekly.
 
 ## PowerShell equivalents
 
