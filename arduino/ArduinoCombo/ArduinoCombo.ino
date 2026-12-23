@@ -810,7 +810,7 @@ void Servo_Move()
   if (angle < 10)
     angle = 10;
   MOTORservo.write(angle);
-  delay(10);
+  // delay(10);
 }
 
 void Motor(int Dir, int Speed)
