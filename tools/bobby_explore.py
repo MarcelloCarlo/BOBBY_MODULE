@@ -27,8 +27,8 @@ except ImportError:
     HAS_CV2 = False
 
 from bobby_lib.greetings import (
-    GREETING_CLASSES, GREETINGS, GreetingGenerator, ObjectGreeter,
-    greeting_for,
+    GREETING_CLASSES, GREETING_EVERY_N_CYCLES, GREETINGS, GreetingGenerator,
+    ObjectGreeter, greeting_for,
 )
 from bobby_lib.traps import (
     FLOW_CORNERS, FLOW_MIN_MOVEMENT_PX, LEARNING_DIFF_MIN,
@@ -110,10 +110,10 @@ def main():
                    help="seconds between strategy consultations")
     p.add_argument("--llm-greetings", default="",
                    help="Ollama model tag for generating greeting variety "
-                        "(e.g. gemma3:12b); empty = canned greetings only")
+                        "(e.g. moondream); empty = canned greetings only")
     p.add_argument("--llm-vision", default="",
                    help="Ollama VLM tag for periodic scene description "
-                        "(e.g. qwen3-vl:30b); empty = off. Uses /api/generate "
+                        "(e.g. moondream); empty = off. Uses /api/generate "
                         "with the image inline (the chat template hangs).")
     p.add_argument("--return-home", action="store_true",
                    help="after the run, dead-reckon back to the start pose "

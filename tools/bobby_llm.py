@@ -34,7 +34,7 @@ USAGE
 REQUIREMENTS
   Ollama running locally: https://ollama.com
     winget install Ollama.Ollama
-    ollama pull gemma3:12b
+    ollama pull moondream
 """
 
 import argparse
@@ -55,7 +55,7 @@ from bobby_explore import measure_floor_band, FloorMapper, WallOrientation, Moti
 from bobby_lib.robot import Bobby  # noqa: E402
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
-DEFAULT_MODEL = "gemma3:12b"
+DEFAULT_MODEL = "moondream"
 # Generous timeout: a 1B model on an old CPU can take 20-30 s for a
 # structured answer. The robot is STOPPED while the LLM thinks, so this
 # is safe.

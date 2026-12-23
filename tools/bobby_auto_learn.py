@@ -54,7 +54,7 @@ def main():
                    help="Ollama model tag for greeting variety; empty = canned")
     p.add_argument("--llm-vision", default="",
                    help="Ollama VLM tag for periodic scene description "
-                        "(e.g. qwen3-vl:30b); empty = off")
+                        "(e.g. moondream); empty = off")
     p.add_argument("--return-home", action="store_true",
                    help="each explorer session dead-reckons home at the end "
                         "and verifies with SIFT")
@@ -66,7 +66,11 @@ def main():
     args.speed = max(args.speed, 150)
 
     repo_root = Path(__file__).resolve().parent.parent
-    venv_python = repo_root / ".venv" / "bin/python"
+    # Cross-platform venv interpreter: Windows uses Scripts/python.exe,
+    # POSIX uses bin/python.
+    venv_python = repo_root / ".venv" / (
+        "Scripts/python.exe" if sys.platform == "win32" else "bin/python"
+    )
     python_executable = str(venv_python if venv_python.is_file() else sys.executable)
     out_dir = (
         Path(args.out_dir)
@@ -78,6 +82,19 @@ def main():
     explorer = repo_root / "tools" / "bobby_explore.py"
 
     # Shared HTTP interface from the library (single source of truth).
+    # The venv's site-packages must be on sys.path before importing: when
+    # this script runs via an absolute path, the venv may not be active.
+    # Windows venvs use Lib/site-packages; POSIX use lib{,64}.
+    if sys.platform == "win32":
+        _site_dirs = [repo_root / ".venv" / "Lib" / "site-packages"]
+    else:
+        _site_dirs = [repo_root / ".venv" / "lib", repo_root / ".venv" / "lib64"]
+    for _libdir in _site_dirs:
+        if _libdir.is_dir():
+            for _p in sorted(_libdir.glob("python*/site-packages")):
+                _s = str(_p)
+                if _s not in sys.path:
+                    sys.path.insert(0, _s)
     sys.path.insert(0, str(repo_root / "tools"))
     from bobby_lib.robot import Bobby
 

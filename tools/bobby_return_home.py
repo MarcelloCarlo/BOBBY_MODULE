@@ -25,32 +25,28 @@ from pathlib import Path
 
 import requests
 
-# Shared HTTP interface from the library (also fixes the venv site-packages
-# path for the explorer module import below).
-_REPO = Path(__file__).resolve().parent.parent
-for _libdir in (_REPO / ".venv" / "lib", _REPO / ".venv" / "lib64"):
-    if _libdir.is_dir():
-        for _p in sorted(_libdir.glob("python*/site-packages")):
-            _s = str(_p)
-            if _s not in sys.path:
-                sys.path.insert(0, _s)
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bobby_lib.robot import Bobby
-
-# Load the explorer module to reuse its SIFT verification (single source
-# of truth for HOME_SIFT_INLIERS and the matching logic). The explorer's
-# module-level imports (numpy, cv2) need the venv's site-packages; when
-# this script is launched via an absolute path the venv may not be on
-# sys.path, so add it explicitly.
+# Shared HTTP interface from the library, and the venv's site-packages for
+# the explorer module import below (numpy, cv2). Windows venvs use
+# Lib/site-packages; POSIX use lib{,64}. When this script is launched via
+# an absolute path the venv may not be active, so add it explicitly.
 import sys as _sys
 
 _REPO = Path(__file__).resolve().parent.parent
-for _libdir in (_REPO / ".venv" / "lib", _REPO / ".venv" / "lib64"):
+if _sys.platform == "win32":
+    _site_dirs = [_REPO / ".venv" / "Lib" / "site-packages"]
+else:
+    _site_dirs = [_REPO / ".venv" / "lib", _REPO / ".venv" / "lib64"]
+for _libdir in _site_dirs:
     if _libdir.is_dir():
         for _p in sorted(_libdir.glob("python*/site-packages")):
             _s = str(_p)
             if _s not in _sys.path:
                 _sys.path.insert(0, _s)
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bobby_lib.robot import Bobby
+
+# Load the explorer module to reuse its SIFT verification (single source
+# of truth for HOME_SIFT_INLIERS and the matching logic).
 _spec = importlib.util.spec_from_file_location(
     "bobby_explore", Path(__file__).resolve().parent / "bobby_explore.py"
 )

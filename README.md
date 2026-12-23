@@ -22,45 +22,62 @@ python3 -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
+Windows:
+
+```powershell
+py -m venv .venv
+.venv\Scripts\activate
+python -m pip install -r requirements.txt
+```
+
 OpenCV is included because it enables additional lighting-tolerant classifier
 features (Canny edge density + Otsu bimodality) and YOLO object detection.
 Without OpenCV, exploration falls back to the basic classifier.
 
-Use `.venv/bin/python` if you do not activate the environment.
+Use `.venv/bin/python` (Linux/macOS) or `.venv\Scripts\python` (Windows) if
+you do not activate the environment. The tools auto-detect the platform:
+the runner launches the correct venv interpreter, the supervisor uses
+`ps`/`taskkill` appropriately, and the venv site-packages path resolves
+for both layouts.
 
 ### Optional: local LLM interventions
 
-Install [Ollama](https://ollama.com/download) and pull the models:
+Install [Ollama](https://ollama.com/download) and pull the model:
 
 ```sh
-ollama pull gemma3:12b        # text: strategy, greetings, interventions (8.2 GB)
-ollama pull qwen3-vl:30b      # vision: frame + map reading (19 GB, loaded on demand)
+ollama pull moondream        # text + vision: strategy, greetings, scene description (1.7 GB)
 ```
 
-The supervisor and intervention agent use `gemma3:12b` by default. It is
-natively multimodal-capable but its vision path is broken in current
-Ollama builds (template bug), so text jobs run on Gemma and vision jobs
-run on `qwen3-vl:30b`, which loads only when a frame or map analysis is
-requested. Run the supervisor with `--llm` to hand off a stuck-robot
-intervention to the local model.
+The supervisor and intervention agent use `moondream` by default — a
+single 1.7 GB model handling both text and vision. Run the
+supervisor with `--llm` to hand off a stuck-robot intervention to the local
+model.
+
+**Vision (optional):** `--llm-vision <model>` sends camera frames and the
+rendered map to a local vision-language model for periodic scene
+descriptions. The model must support images via Ollama's `/api/generate`
+endpoint. Note: `gemma3`'s vision path is broken in current Ollama builds
+(template bug — garbled output); a working VLM (e.g. `qwen3-vl:30b`) can be
+pulled if vision is wanted. Without it, the flag is simply omitted and the
+explorer relies on the OpenCV/YOLO pipeline, which handles all realtime
+perception.
 
 For ongoing strategy advice during exploration, add
-`--llm-strategy gemma3:12b`. The LLM receives measured scene and sensor
+`--llm-strategy moondream`. The LLM receives measured scene and sensor
 summaries, not raw camera frames. Add `--conservative` to reject its
 aggressive strategy and retain cautious thresholds.
 
-For greeting variety, add `--llm-greetings gemma3:12b`: the local model
+For greeting variety, add `--llm-greetings moondream`: the local model
 writes a fresh line when Bobby meets a person or pet, falling back to the
 canned pool when Ollama is unreachable or slow.
 
-For periodic scene understanding, add `--llm-vision qwen3-vl:30b`: a local
+For periodic scene understanding, add `--llm-vision <vlm-tag>`: a local
 vision-language model describes the current camera frame every ~45 s
 ("a person is sitting ahead", "the path is clear"). The description is
 logged and fed into the strategy advisor's context. Vision inference
-uses the `/api/generate` endpoint with the image inline — the `qwen3-vl`
-chat template in current Ollama builds never exits thinking mode and
-returns empty content; `generate` works. Expect ~50 s per frame on an
-integrated GPU.
+uses the `/api/generate` endpoint with the image inline. Expect ~50 s per
+frame on an integrated GPU. Requires a VLM with working image support
+(see the note above about `gemma3`'s vision bug).
 
 ### 3. Verify the robot is reachable
 
@@ -92,7 +109,7 @@ python tools/bobby_auto_learn.py --ip 192.168.254.105 \
   --slow-approach-cm 100 \
   --sweep-every-moves 4 \
   --seed-model runs/2026-12-22-2358/learn.json \
-  --llm-strategy gemma3:12b
+  --llm-strategy moondream
 ```
 
 | Parameter | Meaning |
@@ -118,7 +135,7 @@ python tools/bobby_supervisor.py --run-dir runs/2026-12-22-2358 \
   --ip 192.168.254.105 \
   --speed 150 \
   --servo 42 \
-  --llm --llm-model gemma3:12b
+  --llm --llm-model moondream
 ```
 
 The supervisor watches the run's log and `/status`. On a trigger
@@ -141,8 +158,8 @@ The LLM layer needs [Ollama](https://ollama.com) running locally.
 **Pull the models** (same on every platform):
 
 ```bash
-ollama pull gemma3:12b        # text: strategy, greetings, interventions
-ollama pull qwen3-vl:30b      # vision: periodic scene description
+ollama pull moondream        # text: strategy, greetings, interventions
+# (optional) pull a working VLM for --llm-vision if wanted
 ```
 
 **Keep the model permanently loaded** (no cold-start delay on

@@ -57,8 +57,24 @@ POLL_SEC = 10
 
 
 def find_runner_pids():
-    """PIDs of any bobby explorer/auto-learn python processes."""
+    """PIDs of any bobby explorer/auto-learn python processes.
+
+    Cross-platform: POSIX uses ps; Windows uses PowerShell CIM (there is
+    no ps.exe). Both filter for python processes whose command line runs
+    bobby_explore.py or bobby_auto_learn.py.
+    """
     pids = []
+    if sys.platform == "win32":
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | "
+             "Where-Object { $_.CommandLine -match 'bobby_explore|bobby_auto' } | "
+             "Select-Object -ExpandProperty ProcessId"],
+            capture_output=True, text=True, timeout=15, check=True,
+        )
+        pids = [int(line.strip()) for line in out.stdout.splitlines()
+                if line.strip().isdigit()]
+        return pids
     out = subprocess.run(
         ["ps", "-eo", "pid=,comm=,args="],
         capture_output=True, text=True, timeout=15, check=True,
@@ -102,7 +118,7 @@ def main():
                    help="on trigger, hand off to the local LLM agent "
                         "(tools/bobby_llm.py) instead of exiting. Requires "
                         "Ollama running locally.")
-    p.add_argument("--llm-model", default="gemma3:12b",
+    p.add_argument("--llm-model", default="moondream",
                    help="Ollama model tag for the LLM agent")
     args = p.parse_args()
     # Hard floor: the replacement motors stall below 150.
@@ -148,11 +164,20 @@ def main():
             runner_pids = []
         for pid in runner_pids:
             try:
-                os.kill(pid, signal.SIGTERM)
+                if sys.platform == "win32":
+                    # os.kill(pid, SIGTERM) on Windows terminates with exit
+                    # code 1 (not a graceful signal); use taskkill for a
+                    # clean tree kill of the runner and its explorer child.
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pid), "/T", "/F"],
+                        capture_output=True, timeout=10,
+                    )
+                else:
+                    os.kill(pid, signal.SIGTERM)
                 log(f"  killed PID {pid}")
             except ProcessLookupError:
                 log(f"  PID {pid} already exited")
-            except OSError as e:
+            except (OSError, subprocess.SubprocessError) as e:
                 log(f"  could not stop PID {pid}: {e}")
 
         # Evidence: current status + frame + log tail.
