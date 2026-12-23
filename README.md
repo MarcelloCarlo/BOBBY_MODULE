@@ -45,7 +45,24 @@ Start them in this order.
 
 ### 1. Start the runner
 
+```bash
+# Linux / macOS
+python tools/bobby_auto_learn.py --ip 192.168.254.105 \
+  --total-hours 0.5 \
+  --session-minutes 10 \
+  --speed 150 \
+  --burst-ms 150 \
+  --spin-ms 450 \
+  --reverse-ms 300 \
+  --ultrasonic-floor-cm 60 \
+  --slow-approach-cm 100 \
+  --sweep-every-moves 4 \
+  --seed-model runs/2026-12-22-2358/learn.json \
+  --llm-strategy qwen2.5:1.5b
+```
+
 ```powershell
+# Windows (PowerShell)
 python tools/bobby_auto_learn.py --ip 192.168.254.105 `
   --total-hours 0.5 `
   --session-minutes 10 `
@@ -78,7 +95,17 @@ supervisor.
 
 In a second terminal:
 
+```bash
+# Linux / macOS
+python tools/bobby_supervisor.py --run-dir runs/2026-12-22-2358 \
+  --ip 192.168.254.105 \
+  --speed 150 \
+  --servo 42 \
+  --llm --llm-model qwen2.5:1.5b
+```
+
 ```powershell
+# Windows (PowerShell)
 python tools/bobby_supervisor.py --run-dir runs/2026-12-22-2358 `
   --ip 192.168.254.105 `
   --speed 150 `
@@ -94,23 +121,45 @@ waiting for a human.
 
 ### 3. Local LLM (Ollama) — install once
 
-The LLM layer needs [Ollama](https://ollama.com) running locally:
+The LLM layer needs [Ollama](https://ollama.com) running locally.
 
-```powershell
-winget install Ollama.Ollama
+**Install:**
+
+| Platform | Command |
+|---|---|
+| macOS / Linux | `curl -fsSL https://ollama.com/install.sh \| sh` |
+| Windows | `winget install Ollama.Ollama` (or download the installer from [ollama.com](https://ollama.com)) |
+
+**Pull the model** (same on every platform):
+
+```bash
 ollama pull qwen2.5:1.5b
 ```
 
-Keep the model permanently loaded (no cold-start delay on interventions):
+**Keep the model permanently loaded** (no cold-start delay on
+interventions). Set the environment variable before the Ollama service
+starts:
 
-```powershell
-# set the env var, then restart the Ollama service
+```bash
+# Linux (systemd service)
+sudo systemctl edit ollama
+# add:
+#   [Service]
+#   Environment="OLLAMA_KEEP_ALIVE=-1"
+# then: sudo systemctl restart ollama
+
+# macOS (launchd) — set it in your shell profile or via launchctl:
+launchctl setenv OLLAMA_KEEP_ALIVE -1
+# then restart the Ollama app
+
+# Windows (PowerShell, persists for the user)
 [Environment]::SetEnvironmentVariable("OLLAMA_KEEP_ALIVE", "-1", "User")
+# then restart the Ollama service
 ```
 
-Verify it's serving:
+**Verify it's serving** (same on every platform):
 
-```powershell
+```bash
 curl http://localhost:11434/api/version
 ```
 
@@ -126,9 +175,27 @@ The LLM is used at two timescales:
 Both degrade gracefully: without Ollama the explorer runs computed-only
 strategies and the supervisor writes `INTERVENTION.md` for a human instead.
 
+The LLM is used at two timescales:
+- **Strategy advisor** (every ~20 s): picks the behavior mode — explore,
+  cautious, aggressive, leave_area, wait — which shifts decision-ladder
+  parameters. The scripted reflexes keep realtime control of the wheels.
+- **Intervention agent** (on supervisor trigger): reads the evidence
+  (status, measured frame features, log tail), decides an escape plan,
+  executes it over HTTP, verifies clearance improved, retries once if not,
+  and restarts the run.
+
+Both degrade gracefully: without Ollama the explorer runs computed-only
+strategies and the supervisor writes `INTERVENTION.md` for a human instead.
+
 ### 4. Watch the run
 
+```bash
+# Linux / macOS
+tail -f runs/2026-12-22-2358/cam.log
+```
+
 ```powershell
+# Windows (PowerShell)
 Get-Content runs/2026-12-22-2358/cam.log -Tail 20 -Wait
 ```
 
@@ -153,7 +220,7 @@ The LCD shows `AI MODE: <state>` on row 1 and the forward/avoid counters
 `Ctrl+C` the runner and supervisor. The cleanup path commands the robot to
 stop. If the robot is unresponsive, stop it directly:
 
-```powershell
+```bash
 curl "http://192.168.254.105/control?var=car&val=3"
 ```
 
@@ -161,7 +228,20 @@ curl "http://192.168.254.105/control?var=car&val=3"
 
 The replacement motors are faster than the originals. Until they're broken in:
 
+```bash
+# Linux / macOS
+python tools/bobby_auto_learn.py \
+  --speed 150 \
+  --burst-ms 250 \
+  --spin-ms 450 \
+  --reverse-ms 350 \
+  --ultrasonic-floor-cm 50 \
+  --slow-approach-cm 80 \
+  --sweep-every-moves 4
+```
+
 ```powershell
+# Windows (PowerShell)
 python tools/bobby_auto_learn.py `
   --speed 150 `
   --burst-ms 250 `
@@ -185,8 +265,8 @@ python tools/bobby_auto_learn.py `
 The model (`learn.json`) is what the robot learned about *your room*. To
 continue from a previous run's model:
 
-```powershell
-python tools/bobby_auto_learn.py --speed 150 `
+```bash
+python tools/bobby_auto_learn.py --speed 150 \
   --seed-model runs/2026-12-21-2154/learn.json
 ```
 
@@ -271,7 +351,7 @@ See [runs/README.md](runs/README.md) for the full layout and log format.
 The learning data (`learn.json`) is tiny (~0.3 KB per run), but saved frames
 bloat quickly. Prune old runs while keeping every learning snapshot:
 
-```powershell
+```bash
 python tools/bobby_compact.py             # dry run: shows what would happen
 python tools/bobby_compact.py --apply     # execute
 ```
