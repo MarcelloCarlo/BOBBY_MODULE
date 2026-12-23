@@ -14,19 +14,46 @@ HTTP — no USB tether needed after flashing.
 
 ### 2. Install dependencies
 
-```powershell
-python -m pip install requests pillow numpy
+Linux / macOS:
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
 
-Optional, but recommended — adds two lighting-tolerant features to the
-obstacle classifier (Canny edge density + Otsu bimodality):
+Windows:
 
 ```powershell
-python -m pip install opencv-python
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 ```
 
-The scripts auto-detect OpenCV: with it, the classifier gets 5 features;
-without it, it falls back to the original 3 and still works.
+OpenCV is included because it enables additional lighting-tolerant classifier
+features (Canny edge density + Otsu bimodality) and YOLO object detection.
+Without OpenCV, exploration falls back to the basic classifier.
+
+On Linux/macOS, use `.venv/bin/python` if you do not activate the environment.
+On Windows, use `.venv\Scripts\python`.
+
+### Optional: local LLM interventions
+
+Install [Ollama](https://ollama.com/download) and pull the default model:
+
+```sh
+ollama pull qwen3:30b
+```
+
+The supervisor and intervention agent use `qwen3:30b` by default. It requires
+about 19 GB of model storage and runs on CPU when no supported GPU is available;
+CPU inference can be slower. Run the supervisor with `--llm` to hand off a
+stuck-robot intervention to the local model.
+
+For ongoing strategy advice during exploration, add
+`--llm-strategy qwen3:30b`. The LLM receives measured scene and sensor
+summaries, not raw camera frames. Add `--conservative` to reject its
+aggressive strategy and retain cautious thresholds.
 
 ### 3. Verify the robot is reachable
 
@@ -249,7 +276,8 @@ python tools/bobby_auto_learn.py `
   --reverse-ms 350 `
   --ultrasonic-floor-cm 50 `
   --slow-approach-cm 80 `
-  --sweep-every-moves 4
+  --sweep-every-moves 4 `
+  --conservative
 ```
 
 | Parameter | Meaning |
@@ -259,6 +287,7 @@ python tools/bobby_auto_learn.py `
 | `--ultrasonic-floor-cm 50` | Hard stop distance |
 | `--slow-approach-cm 80` | Inside this range the burst is halved |
 | `--sweep-every-moves 4` | Servo floor-check frequency |
+| `--conservative` | Reject aggressive local-LLM strategies |
 
 ## Seeding from previous learning
 
@@ -343,6 +372,17 @@ vetoes are suppressed and the distance sensors rule.
 | Separation gate | Model clusters converged | Camera vetoes suppressed |
 | Moving-obstacle wait | ≥8% band motion while stationary | Wait 3 s (person/pet will move on) |
 | Supervisor | Avoid-loop, no-progress, blind, reboot storm, corner-orbit | Stop, evidence, LLM intervention |
+
+Floor/obstacle features and YOLOv8n live-entity detection are processed on
+every captured perception frame. Greeting cooldowns prevent repeating the
+same greeting while a person or animal remains in view. Only selected frames
+are saved to the run folder; the full stream is analyzed live.
+
+Before any chassis movement, every explorer session—including each session
+started by auto-learn—stops the robot and sweeps the camera across five
+floor-viewing angles (35, 40, 45, 50, 55). It logs the measured features, then
+performs the heading survey; if all five floor frames cannot be captured, the
+session aborts before moving.
 
 ## Run artifacts
 

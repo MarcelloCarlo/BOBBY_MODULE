@@ -1,5 +1,6 @@
 build/
 .vscode/
+.venv/
 
 # Robot run artifacts: logs, learned model, captured frames, map analysis.
 # These are per-run data, not source. They live in the repo so they survive

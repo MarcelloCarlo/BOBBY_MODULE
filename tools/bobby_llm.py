@@ -34,7 +34,7 @@ USAGE
 REQUIREMENTS
   Ollama running locally: https://ollama.com
     winget install Ollama.Ollama
-    ollama pull llama3.2:1b
+    ollama pull qwen3:30b
 """
 
 import argparse
@@ -54,7 +54,7 @@ sys.path.insert(0, str(REPO_ROOT / "tools"))
 from bobby_explore import measure_floor_band, FloorMapper, WallOrientation, MotionDetector  # noqa: E402
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
-DEFAULT_MODEL = "llama3.2:1b"
+DEFAULT_MODEL = "qwen3:30b"
 # Generous timeout: a 1B model on an old CPU can take 20-30 s for a
 # structured answer. The robot is STOPPED while the LLM thinks, so this
 # is safe.
@@ -253,6 +253,34 @@ Answer with exactly this JSON format and nothing else:
 def ask_llm(summary, model):
     """Query the local Ollama model. Returns (plan_dict, raw_response)."""
     prompt = PROMPT_TEMPLATE.format(summary=summary)
+    if model.startswith("qwen3"):
+        prompt += "\n/no_think"
+    plan_schema = {
+        "type": "object",
+        "properties": {
+            "steps": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 4,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": sorted(ALLOWED_ACTIONS),
+                        },
+                        "direction": {"type": "string", "enum": ["left", "right"]},
+                        "seconds": {"type": "number"},
+                    },
+                    "required": ["action", "seconds"],
+                    "additionalProperties": False,
+                },
+            },
+            "reason": {"type": "string"},
+        },
+        "required": ["steps", "reason"],
+        "additionalProperties": False,
+    }
     try:
         r = requests.post(
             OLLAMA_URL,
@@ -260,6 +288,8 @@ def ask_llm(summary, model):
                 "model": model,
                 "prompt": prompt,
                 "stream": False,
+                "think": False,
+                "format": plan_schema,
                 "options": {
                     "temperature": 0.2,   # escapes should be deterministic
                     "num_predict": 200,   # keep the answer short
@@ -274,6 +304,17 @@ def ask_llm(summary, model):
 
     # Extract the JSON object from the response — small models sometimes
     # wrap it in prose or markdown fences.
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        parsed = None
+    if isinstance(parsed, dict) and isinstance(parsed.get("steps"), list):
+        reason = parsed.get("reason", "")
+        return {
+            "steps": parsed["steps"],
+            "reason": reason if isinstance(reason, str) else "",
+        }, raw
+
     # Small models frequently emit malformed JSON here (missing brackets,
     # multiple concatenated objects, reasons nested in steps). Rather than
     # fighting the format, extract every step-shaped object with a regex and

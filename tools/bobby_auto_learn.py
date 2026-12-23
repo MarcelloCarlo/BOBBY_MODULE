@@ -46,9 +46,15 @@ def main():
     p.add_argument("--llm-strategy", default="",
                    help="Ollama model tag for continuous strategy advice")
     p.add_argument("--strategy-interval-sec", type=float, default=20.0)
+    p.add_argument("--conservative", action="store_true",
+                   help="reject aggressive LLM strategies in each explorer session")
     args = p.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
+    venv_python = repo_root / ".venv" / (
+        "Scripts/python.exe" if sys.platform == "win32" else "bin/python"
+    )
+    python_executable = str(venv_python if venv_python.is_file() else sys.executable)
     out_dir = (
         Path(args.out_dir)
         if args.out_dir
@@ -169,7 +175,7 @@ def main():
 
             # Run one session.
             cmd = [
-                sys.executable,
+                python_executable,
                 str(explorer),
                 "--ip", args.ip,
                 "--duration-min", str(int(this_session)),
@@ -187,6 +193,8 @@ def main():
             if args.llm_strategy:
                 cmd += ["--llm-strategy", args.llm_strategy,
                         "--strategy-interval-sec", str(args.strategy_interval_sec)]
+            if args.conservative:
+                cmd.append("--conservative")
 
             try:
                 result = subprocess.run(
@@ -199,10 +207,17 @@ def main():
                     for line in result.stdout.splitlines():
                         with open(auto_log, "a", encoding="utf-8") as f:
                             f.write(f"    {line}\n")
-                if result.returncode != 0 and result.stderr:
-                    for line in result.stderr.splitlines()[-5:]:
-                        log(f"    stderr: {line}")
-                failures = 0
+                if result.returncode != 0:
+                    failures += 1
+                    log(f"  session {session} exited with code {result.returncode}")
+                    if result.stderr:
+                        for line in result.stderr.splitlines()[-5:]:
+                            log(f"    stderr: {line}")
+                    if failures >= 3:
+                        log("  3 consecutive failures; stopping")
+                        break
+                else:
+                    failures = 0
             except subprocess.TimeoutExpired:
                 log(f"  session {session} timed out; continuing")
                 send("car", 3)
@@ -231,7 +246,7 @@ def main():
         log("interrupted by user")
     finally:
         send("car", 3)
-        send("speed", 240)
+        send("speed", args.speed)
         final = get_status()
         elapsed_min = (time.monotonic() - start_time) / 60.0
         if final:

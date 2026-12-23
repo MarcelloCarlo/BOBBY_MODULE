@@ -74,12 +74,9 @@ except ImportError:
 YOLO_INPUT = 320
 GREETING_CONFIDENCE = 0.5
 GREETING_COOLDOWN_SEC = 45.0
-# How often YOLO runs at all. Detection costs ~30-70 ms per frame; running it
-# every perception cycle (~2 s) competes with the floor-mapping loop for CPU
-# and adds latency to the collision decision. Mapping is the priority, so
-# detection runs on a fraction of cycles — enough to catch a person or pet
-# standing in view within a few seconds, without taxing every cycle.
-GREETING_EVERY_N_CYCLES = 3
+# Run YOLO on every captured perception frame. The per-class greeting
+# cooldown prevents repeat announcements while keeping detection current.
+GREETING_EVERY_N_CYCLES = 1
 
 # COCO class ids this build cares about.
 GREETING_CLASSES = {
@@ -945,6 +942,8 @@ class StrategyAdvisor:
             prompt = STRATEGY_PROMPT.format(
                 proposed=proposed, summary=scene_summary, stats=stats_line
             )
+            if self.model.startswith("qwen3"):
+                prompt += "\n/no_think"
             r = _r.post(
                 "http://localhost:11434/api/generate",
                 json={
@@ -952,11 +951,16 @@ class StrategyAdvisor:
                     "prompt": prompt,
                     "stream": False,
                     "keep_alive": -1,
-                    "options": {"temperature": 0.2, "num_predict": 8},
+                    "think": False,
+                    "format": {
+                        "type": "string",
+                        "enum": ["yes", *self.STRATEGIES],
+                    },
+                    "options": {"temperature": 0.2, "num_predict": 16},
                 },
                 timeout=90,
             )
-            answer = r.json().get("response", "").strip().lower()
+            answer = r.json().get("response", "").strip().strip('"').lower()
             if answer.startswith("yes"):
                 self.log(f"  STRATEGY: {self.strategy} -> {proposed} (llm confirmed)")
                 self.strategy = proposed
@@ -977,9 +981,12 @@ class StrategyAdvisor:
             self.strategy = proposed
         return self.strategy
 
-    def apply(self, args):
+    def apply(self, args, conservative=False):
         """Shift the decision-ladder parameters for the current strategy.
         Mutates args in place; the ladder reads them every cycle."""
+        if conservative and self.strategy == "aggressive":
+            self.strategy = "cautious"
+            self.log("  STRATEGY: aggressive rejected (conservative run)")
         if self.strategy == "cautious":
             args.ultrasonic_floor_cm = max(args.ultrasonic_floor_cm, 70)
             args.slow_approach_cm = max(args.slow_approach_cm, 110)
@@ -1794,6 +1801,8 @@ def main():
                         "(e.g. qwen2.5:1.5b); empty = off")
     p.add_argument("--strategy-interval-sec", type=float, default=20.0,
                    help="seconds between strategy consultations")
+    p.add_argument("--conservative", action="store_true",
+                   help="reject aggressive LLM strategies and use cautious settings")
     args = p.parse_args()
     # Hard floor: the replacement motors stall below 150. Applies to every
     # speed the explorer sets, including the unstuck boost and pivots.
@@ -2001,6 +2010,55 @@ def main():
         "(natural LED imbalance)"
     )
 
+    def servo_sweep():
+        """Capture and classify the floor-viewing band at each servo angle."""
+        angles = [35, 40, 45, 50, 55]
+        results = []
+        try:
+            for angle in angles:
+                send("servo", angle)
+                time.sleep(0.55)
+                frame_path = grab(f"sweep{angle}")
+                if frame_path:
+                    band = measure_floor_band(frame_path, floor_hist)
+                    if band:
+                        results.append({
+                            "angle": angle,
+                            "blocked": model.blocked(band),
+                            "edge": band["edge_pct"],
+                            "std": band["std"],
+                            "near_far": band["near_far"],
+                        })
+                    frame_path.unlink(missing_ok=True)
+        finally:
+            send("servo", args.servo_center)
+            time.sleep(0.4)
+        return results
+
+    def startup_floor_survey():
+        """Inspect the floor band without chassis movement before exploring."""
+        log("STARTUP FLOOR SURVEY: stationary camera sweep before chassis survey")
+        send("car", 3)
+        sweep = servo_sweep()
+        if len(sweep) != 5:
+            log(f"ABORT: floor survey captured {len(sweep)}/5 usable frames")
+            return False
+
+        model_trained = model.clear_edge is not None and model.block_edge is not None
+        observations = []
+        for sample in sweep:
+            if not model_trained:
+                vote = "untrained"
+            else:
+                vote = "blocked" if sample["blocked"] else "clear"
+            observations.append(
+                f"{sample['angle']}:{vote}"
+                f"(e{sample['edge']:.1f}/s{sample['std']:.1f}/"
+                f"n{sample['near_far']:.2f})"
+            )
+        log("  floor sweep: " + " ".join(observations))
+        return True
+
     # ---- STARTUP SURVEY ----
     # Before the first move, rotate a full circle and analyze every
     # direction: distance sensors + camera at each heading. This gives the
@@ -2137,7 +2195,8 @@ def main():
             )
             survey_stats = f"forwards=0 avoids=0 escapes=0 revisits=1"
             initial = advisor.maybe_advise(survey_summary, survey_stats)
-            advisor.apply(args)
+            advisor.apply(args, conservative=args.conservative)
+            initial = advisor.strategy
             log(f"  initial strategy: {initial}")
 
         # Return the best heading so the first forward can aim at it.
@@ -2147,6 +2206,9 @@ def main():
             return best_rot
         return None
 
+    if not startup_floor_survey():
+        send("car", 3)
+        sys.exit(1)
     survey_target_deg = startup_survey()
 
     # If the survey found a best heading, turn to it before the first move
@@ -2266,33 +2328,6 @@ def main():
             return
         set_lcd(state, thought)
         last_lcd_state, last_lcd_thought = state, thought
-
-    def servo_sweep():
-        """Sweep the camera across the floor-viewing band and report which
-        angles are blocked. Inspects the scene without moving the chassis, so
-        it is immune to motor drift."""
-        angles = [35, 40, 45, 50, 55]
-        results = []
-        for a in angles:
-            send("servo", a)
-            time.sleep(0.55)  # MG90S travel + auto-exposure settle
-            f = grab(f"sweep{a}")
-            if f:
-                band = measure_floor_band(f, floor_hist)
-                if band:
-                    results.append(
-                        {
-                            "angle": a,
-                            "blocked": model.blocked(band),
-                            "edge": band["edge_pct"],
-                            "std": band["std"],
-                            "near_far": band["near_far"],
-                        }
-                    )
-                f.unlink(missing_ok=True)
-        send("servo", args.servo_center)
-        time.sleep(0.4)
-        return results
 
     def near_field_blocked():
         """Tilt the camera DOWN (servo 20-30) and check the 0-30 cm zone.
@@ -2603,7 +2638,7 @@ def main():
                     f"{sift_recognizer.visits_to_current()}"
                 )
                 advisor.maybe_advise("; ".join(scene_bits), stats_line)
-                advisor.apply(args)
+                advisor.apply(args, conservative=args.conservative)
             # Track the previous frame for the next cycle's diff. The live
             # frame is renamed or deleted later, so copy it to a stable path.
             if frame:
@@ -2633,10 +2668,8 @@ def main():
             # camera looks up at them. Runs on the full frame, not the floor
             # band, because faces and bodies sit in the upper half.
             #
-            # PRIORITY NOTE: floor mapping and collision avoidance come
-            # first. Detection only runs every Nth cycle so its ~30-70 ms
-            # inference cost does not tax the mapping loop; a subject in view
-            # is still caught within a few seconds.
+            # Detection runs on every captured frame; greeting cooldowns
+            # prevent repeat announcements for a subject that stays in view.
             #
             # LED COURTESY: the adaptive lighting can push the LED to 200/255
             # at night. Pointing a camera with that LED up at someone's face

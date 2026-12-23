@@ -35,7 +35,10 @@ fires; then it takes control, stops everything, and writes the evidence.
 
 import argparse
 import json
+import os
 import re
+import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -56,20 +59,31 @@ POLL_SEC = 10
 def find_runner_pids():
     """PIDs of any bobby explorer/auto-learn python processes."""
     pids = []
-    try:
+    if os.name == "nt":
         out = subprocess.run(
             ["powershell", "-NoProfile", "-Command",
              "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | "
              "Where-Object { $_.CommandLine -match 'bobby_explore|bobby_auto' } | "
              "Select-Object -ExpandProperty ProcessId"],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, timeout=15, check=True,
+        )
+        pids = [int(line.strip()) for line in out.stdout.splitlines()
+                if line.strip().isdigit()]
+    else:
+        out = subprocess.run(
+            ["ps", "-eo", "pid=,comm=,args="],
+            capture_output=True, text=True, timeout=15, check=True,
         )
         for line in out.stdout.splitlines():
-            line = line.strip()
-            if line.isdigit():
-                pids.append(int(line))
-    except Exception:
-        pass
+            fields = line.strip().split(maxsplit=2)
+            if len(fields) != 3 or not fields[0].isdigit():
+                continue
+            if not Path(fields[1]).name.startswith("python"):
+                continue
+            args = shlex.split(fields[2])
+            if any(Path(arg).name in {"bobby_explore.py", "bobby_auto_learn.py"}
+                   for arg in args):
+                pids.append(int(fields[0]))
     return pids
 
 
@@ -99,7 +113,7 @@ def main():
                    help="on trigger, hand off to the local LLM agent "
                         "(tools/bobby_llm.py) instead of exiting. Requires "
                         "Ollama running locally.")
-    p.add_argument("--llm-model", default="llama3.2:1b",
+    p.add_argument("--llm-model", default="qwen3:30b",
                    help="Ollama model tag for the LLM agent")
     args = p.parse_args()
 
@@ -134,14 +148,19 @@ def main():
             pass
 
         log("killing runner processes...")
-        for pid in find_runner_pids():
+        try:
+            runner_pids = find_runner_pids()
+        except (OSError, subprocess.SubprocessError) as e:
+            log(f"  process discovery failed: {e}")
+            runner_pids = []
+        for pid in runner_pids:
             try:
-                subprocess.run(["powershell", "-NoProfile", "-Command",
-                                f"Stop-Process -Id {pid} -Force"],
-                               capture_output=True, timeout=10)
+                os.kill(pid, signal.SIGTERM)
                 log(f"  killed PID {pid}")
-            except Exception:
-                pass
+            except ProcessLookupError:
+                log(f"  PID {pid} already exited")
+            except OSError as e:
+                log(f"  could not stop PID {pid}: {e}")
 
         # Evidence: current status + frame + log tail.
         status = None
