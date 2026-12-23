@@ -266,12 +266,12 @@ A5  I2C SCL (LCD+iToF)       GPIO34 camera Y8
 | Subsystem | Status |
 |---|---|
 | ESP32 ↔ Uno UART | Working |
-| ESP32 ↔ Pico UART | **Working** — 669 packets, 0 CRC errors |
+| ESP32 ↔ Pico UART | **On Standby** |
 | Camera | Working (VGA, quality 12) |
 | HC-SR04 | Working |
 | LCD | Working |
-| iToF | **Dead** — module failed 2026-11-13, replacement on order |
+| iToF | Working |
 | Microphone (Uno) | **Working** — resolved 2026-12-22 after being flat since 2026-11-13; likely a loose connection that reseated. Ambient std ~10, speech std 50+ with clipping |
-| Microphone (Pico) | **Working** — level 55–88, varies with sound |
+| Microphone (Pico) | **On Standby** |
 | Motors | Working |
 | Servo | Working (clamp 10–170) |
