@@ -8,6 +8,21 @@ drives.
 
 ---
 
+## Physical dimensions (measured 2026-12-23)
+
+| Dimension | Value | Measured from |
+|---|---|---|
+| Length | 24 cm | Rear to front chassis tip |
+| Width | 17 cm | Outermost left wheel to outermost right wheel |
+| Height | 14 cm | Floor to the top of the ESP32 camera bracket |
+
+These drive the occupancy-map footprint rendering, gap-drivability checks
+(a gap must exceed the 17 cm wheel span plus margin), and clearance margins
+in `tools/bobby_explore.py` (`ROBOT_LENGTH_CM` / `ROBOT_WIDTH_CM` /
+`ROBOT_HEIGHT_CM`).
+
+---
+
 ## Board summary
 
 | Board | Role | Firmware |

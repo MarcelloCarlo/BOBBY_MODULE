@@ -59,31 +59,20 @@ POLL_SEC = 10
 def find_runner_pids():
     """PIDs of any bobby explorer/auto-learn python processes."""
     pids = []
-    if os.name == "nt":
-        out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | "
-             "Where-Object { $_.CommandLine -match 'bobby_explore|bobby_auto' } | "
-             "Select-Object -ExpandProperty ProcessId"],
-            capture_output=True, text=True, timeout=15, check=True,
-        )
-        pids = [int(line.strip()) for line in out.stdout.splitlines()
-                if line.strip().isdigit()]
-    else:
-        out = subprocess.run(
-            ["ps", "-eo", "pid=,comm=,args="],
-            capture_output=True, text=True, timeout=15, check=True,
-        )
-        for line in out.stdout.splitlines():
-            fields = line.strip().split(maxsplit=2)
-            if len(fields) != 3 or not fields[0].isdigit():
-                continue
-            if not Path(fields[1]).name.startswith("python"):
-                continue
-            args = shlex.split(fields[2])
-            if any(Path(arg).name in {"bobby_explore.py", "bobby_auto_learn.py"}
-                   for arg in args):
-                pids.append(int(fields[0]))
+    out = subprocess.run(
+        ["ps", "-eo", "pid=,comm=,args="],
+        capture_output=True, text=True, timeout=15, check=True,
+    )
+    for line in out.stdout.splitlines():
+        fields = line.strip().split(maxsplit=2)
+        if len(fields) != 3 or not fields[0].isdigit():
+            continue
+        if not Path(fields[1]).name.startswith("python"):
+            continue
+        args = shlex.split(fields[2])
+        if any(Path(arg).name in {"bobby_explore.py", "bobby_auto_learn.py"}
+               for arg in args):
+            pids.append(int(fields[0]))
     return pids
 
 

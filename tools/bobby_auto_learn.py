@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bobby auto-learning runner — Python port of bobby-auto-learn.ps1.
+"""Bobby auto-learning runner.
 
 Chains explorer sessions back to back so the robot keeps learning without
 supervision. Between sessions it checks health, recovers if needed, and
@@ -52,14 +52,18 @@ def main():
     p.add_argument("--strategy-interval-sec", type=float, default=20.0)
     p.add_argument("--llm-greetings", default="",
                    help="Ollama model tag for greeting variety; empty = canned")
+    p.add_argument("--llm-vision", default="",
+                   help="Ollama VLM tag for periodic scene description "
+                        "(e.g. qwen3-vl:30b); empty = off")
+    p.add_argument("--return-home", action="store_true",
+                   help="each explorer session dead-reckons home at the end "
+                        "and verifies with SIFT")
     p.add_argument("--conservative", action="store_true",
                    help="reject aggressive LLM strategies in each explorer session")
     args = p.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
-    venv_python = repo_root / ".venv" / (
-        "Scripts/python.exe" if sys.platform == "win32" else "bin/python"
-    )
+    venv_python = repo_root / ".venv" / "bin/python"
     python_executable = str(venv_python if venv_python.is_file() else sys.executable)
     out_dir = (
         Path(args.out_dir)
@@ -201,6 +205,10 @@ def main():
                         "--strategy-interval-sec", str(args.strategy_interval_sec)]
             if args.llm_greetings:
                 cmd += ["--llm-greetings", args.llm_greetings]
+            if args.llm_vision:
+                cmd += ["--llm-vision", args.llm_vision]
+            if args.return_home:
+                cmd.append("--return-home")
             if args.conservative:
                 cmd.append("--conservative")
 

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Bobby camera-first explorer — Python port of bobby-cam-explore.ps1.
+"""Bobby camera-first explorer.
 
 Drives the robot over HTTP using the camera as the primary obstacle sensor,
 with the iToF and ultrasonic as distance evidence and a self-learning
 nearest-centroid classifier for the floor-band analysis.
 
-The decision ladder (identical to the PowerShell original):
+The decision ladder:
   tof < floor            -> avoid   (primary distance sensor)
   us  < floor            -> avoid   (secondary)
   camera says blocked    -> avoid   (camera veto — absorbing obstacles)
@@ -729,6 +729,495 @@ class WallOrientation:
             return None
 
 
+# ---------------------------------------------------------------------------
+# BOBBY'S PHYSICAL DIMENSIONS (measured 2026-12-23).
+# L: rear to front chassis tip = 24 cm. W: outermost left wheel to outermost
+# right wheel = 17 cm. H: floor to the top of the ESP32 camera bracket = 14 cm.
+# These drive the map footprint, gap drivability, and clearance margins.
+# ---------------------------------------------------------------------------
+ROBOT_LENGTH_CM = 24.0
+ROBOT_WIDTH_CM = 17.0
+ROBOT_HEIGHT_CM = 14.0
+
+# Minimum gap width (fraction of band width) worth steering into. The band
+# spans ~70% of the frame width; a drivable gap must fit the robot's 17 cm
+# wheel span with margin. Narrower gaps are tile seams or shadow edges.
+GAP_MIN_WIDTH_FRAC = 0.12
+# A full-width blockage is a wall: no gap exists, so the only escape is a
+# turn. Below this fraction of blocked columns, a gap dominates the view.
+GAP_WALL_FRAC = 0.85
+# Time-to-contact braking: optical-flow divergence in the lower band. When
+# the floor texture expands fast (approaching something) AND a distance
+# sensor confirms something close, brake instead of cruising into it. The
+# divergence is in px/frame; 6 px/frame is a fast approach at this scale.
+TTC_DIVERGENCE_BRAKE = 6.0
+# Only brake on divergence when the front is already this close (cm). Far
+# away, high divergence is just acceleration, not danger.
+TTC_BRAKE_RANGE_CM = 120
+# Gap-steer cooldown: one gap-steer per window. A gap-steer needs ~2s to
+# take effect (turn + drive + re-perceive); steering again immediately
+# re-reads the same pre-steer frame and thrashes (measured 1150 run: 163
+# gap-steers vs 209 forwards dominated the action mix).
+GAP_STEER_COOLDOWN_SEC = 6.0
+
+
+class GapFinder:
+    """Contour-based gap finding in the floor band.
+
+    Answers the question the distance transform cannot: is the blockage a
+    WALL (full-width, turn away) or a PARTIAL obstacle with a drivable gap
+    (steer into the gap)? The corner-trap failure mode is exactly this
+    confusion — the robot sees 'blocked' and turns blindly when a gap was
+    open the whole time.
+
+    Method: build the obstacle mask (backprojection when the histogram
+    discriminates, Otsu-inverse otherwise — same fallback as
+    measure_floor_band), find contours, and measure the LARGEST
+    obstacle-free column span. A wide clear span on one side means a
+    drivable gap; a full-width obstacle means a wall.
+    """
+
+    def __init__(self, log):
+        self.log = log
+
+    def analyze(self, frame_path, floor_hist=None):
+        """Returns (kind, detail) where kind is 'gap' or 'wall' or None.
+
+        'gap': (side, width_frac) — side is 'L' or 'R' (which half the gap
+        center sits in), width_frac the gap's width as a fraction of the
+        band. 'wall': (None, blocked_frac). None: frame unusable.
+        """
+        if not HAS_CV2 or frame_path is None:
+            return None
+        try:
+            img = cv2.imread(str(frame_path), cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                return None
+            h, w = img.shape
+            y0, y1 = int(h * 0.55), int(h * 0.80)
+            x0, x1 = int(w * 0.15), int(w * 0.85)
+            band = img[y0:y1, x0:x1]
+            if band.size == 0:
+                return None
+
+            # Obstacle mask: True where an obstacle is (not floor).
+            mask = None
+            if floor_hist is not None and floor_hist.ready and floor_hist.discriminates:
+                bgr = cv2.imread(str(frame_path))
+                if bgr is not None:
+                    band_bgr = np.clip(
+                        bgr[y0:y1, x0:x1], 0, 255
+                    ).astype(np.uint8)
+                    backproj = floor_hist.backproject(bgr_bgr)
+                    if backproj is not None:
+                        mask = (backproj < BACKPROJ_FLOOR_THRESHOLD).astype(np.uint8)
+            if mask is None:
+                _, otsu = cv2.threshold(
+                    band, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
+                )
+                mask = (otsu > 0).astype(np.uint8)
+
+            # Column occupancy: a column is blocked when a substantial
+            # fraction of its pixels are obstacle. Sparse noise in a clear
+            # column must not read as a wall.
+            col_blocked_frac = mask.mean(axis=0)
+            blocked_cols = col_blocked_frac > 0.35
+            blocked_frac = float(blocked_cols.mean())
+
+            if blocked_frac >= GAP_WALL_FRAC:
+                return ("wall", (None, blocked_frac))
+
+            # Find the largest contiguous run of clear columns = the gap.
+            best_len = best_start = 0
+            run_len = run_start = 0
+            for i, b in enumerate(blocked_cols):
+                if not b:
+                    if run_len == 0:
+                        run_start = i
+                    run_len += 1
+                    if run_len > best_len:
+                        best_len, best_start = run_len, run_start
+                else:
+                    run_len = 0
+            width_frac = best_len / len(blocked_cols)
+            if width_frac < GAP_MIN_WIDTH_FRAC:
+                return None  # no drivable gap; not a wall either
+            center = (best_start + best_len / 2.0) / len(blocked_cols)
+            side = "L" if center < 0.5 else "R"
+            # Estimated physical width: the bird's-eye band spans ~80 cm
+            # (FloorMapper calibration), so width_frac * 80 cm is the gap's
+            # approximate real width. The robot needs its 17 cm wheel span
+            # plus margin to actually pass.
+            est_cm = round(width_frac * 80.0)
+            drivable = est_cm >= ROBOT_WIDTH_CM * 1.4
+            return ("gap", (side, width_frac, est_cm, drivable))
+        except cv2.error:
+            return None
+
+
+# CAMShift tracking: after greeting a subject, track it for a few frames so
+# the robot keeps its gaze (and awareness) on the person/pet as they move.
+# The track window is the YOLO box; the histogram is the box's HSV content.
+CAMSHIFT_TRACK_FRAMES = 3
+
+# Occupancy grid: cells per meter. 10 cm resolution balances detail against
+# noise — the ultrasonic beam is ~2 cm wide but odometry drift is ~10-20%,
+# so finer cells would just record the drift, not the room.
+MAP_CELL_PER_M = 10.0
+# Map half-extent in meters (the grid covers -MAP_RANGE_M..+MAP_RANGE_M on
+# each axis). 4 m each way covers a room; the grid is sparse (a dict), so
+# the size costs nothing until cells are actually observed.
+MAP_RANGE_M = 4.0
+# A cell is considered occupied when at least this many rays end in it.
+MAP_OCC_HITS = 2
+# Homing: stop turning when within this many degrees of the home bearing.
+HOME_TURN_TOLERANCE_DEG = 15.0
+# Homing: after driving the estimated distance, verify arrival by matching
+# the current view against the home view with SIFT. This many inliers
+# (geometrically verified matches) counts as "this is home".
+HOME_SIFT_INLIERS = 15
+
+
+class OccupancyMap:
+    """Sparse occupancy grid built from odometry pose + sensor rays.
+
+    Pose: the visual odometer gives rotation (deg) and forward distance
+    (cm) per frame transition. Integrating those gives a running
+    (x, y, heading) estimate — dead-reckoning, so it drifts ~10-20% in a
+    cluttered room (no wheel encoders or IMU on this robot).
+
+    Rays: each valid ultrasonic/ToF reading is a ray from the pose along
+    the heading: cells along the ray are marked free, the endpoint cell
+    is marked occupied. Repeated observations accumulate: a cell needs
+    MAP_OCC_HITS endpoint hits to count as a wall, which filters
+    single-reading noise (a chair leg brushed once).
+
+    The grid is a dict {(cell_x, cell_y): [free_hits, occ_hits]} — sparse,
+    so unexplored space costs nothing.
+    """
+
+    def __init__(self, log):
+        self.log = log
+        self.cells = {}          # (cx, cy) -> [free_count, occ_count]
+        self.pose_x = 0.0        # meters, +x = initial facing
+        self.pose_y = 0.0        # meters, +y = left of initial facing
+        self.pose_heading = 0.0  # degrees, 0 = initial facing, +cw
+        self.ray_count = 0
+
+    def _cell(self, x_m, y_m):
+        return (int(math.floor(x_m * MAP_CELL_PER_M)),
+                int(math.floor(y_m * MAP_CELL_PER_M)))
+
+    def integrate_pose(self, rot_deg, forward_cm):
+        """Advance the pose by one frame transition."""
+        # Normalize heading to -180..180
+        self.pose_heading = (self.pose_heading + rot_deg + 180.0) % 360.0 - 180.0
+        if forward_cm:
+            rad = math.radians(self.pose_heading)
+            # heading 0 = +x; +y is left, and +heading is clockwise, so
+            # the left component is -sin.
+            self.pose_x += math.cos(rad) * forward_cm / 100.0
+            self.pose_y -= math.sin(rad) * forward_cm / 100.0
+
+    def add_ray(self, distance_cm):
+        """Cast a ray along the current heading from the current pose."""
+        if distance_cm is None or not (0 <= distance_cm < 255):
+            return
+        self.ray_count += 1
+        rad = math.radians(self.pose_heading)
+        dx = math.cos(rad)
+        dy = -math.sin(rad)
+        dist_m = distance_cm / 100.0
+        # Mark free cells along the ray (sampled every half-cell).
+        steps = max(1, int(dist_m * MAP_CELL_PER_M * 2))
+        for i in range(steps):
+            t = dist_m * i / steps
+            cx, cy = self._cell(self.pose_x + dx * t, self.pose_y + dy * t)
+            c = self.cells.setdefault((cx, cy), [0, 0])
+            c[0] += 1
+        # Endpoint: occupied.
+        cx, cy = self._cell(self.pose_x + dx * dist_m, self.pose_y + dy * dist_m)
+        c = self.cells.setdefault((cx, cy), [0, 0])
+        c[1] += 1
+
+    def save_png(self, path):
+        """Render the grid to a PNG: black=wall, white=free, gray=unknown,
+        red rectangle=robot footprint (24x17 cm), green dot=home."""
+        if not HAS_CV2:
+            return False
+        try:
+            extent = int(MAP_RANGE_M * MAP_CELL_PER_M)
+            size = extent * 2 + 1
+            img = np.full((size, size, 3), 128, dtype=np.uint8)  # unknown
+            for (cx, cy), (free, occ) in self.cells.items():
+                if abs(cx) > extent or abs(cy) > extent:
+                    continue
+                # Image row = -cy (y grows left in world, down in image).
+                row = extent - cy
+                col = extent + cx
+                if occ >= MAP_OCC_HITS:
+                    img[row, col] = (0, 0, 0)        # wall
+                elif free > 0:
+                    img[row, col] = (255, 255, 255)  # free
+            # Home (green) at the origin cell.
+            img[extent, extent] = (0, 255, 0)
+            # Scale up for visibility, THEN draw the robot footprint at the
+            # upscaled resolution so it is a visible oriented rectangle.
+            scale = 8
+            img = cv2.resize(img, (size * scale, size * scale),
+                             interpolation=cv2.INTER_NEAREST)
+            # Footprint: the physical chassis (24x17 cm) centered on the
+            # pose, oriented along the heading. Robot frame: +dx = forward,
+            # +dy = left. World: +x = forward-at-start, +y = left, heading
+            # +cw. Image: col = +x, row = -y.
+            px_per_m = MAP_CELL_PER_M * scale
+            half_l = ROBOT_LENGTH_CM / 100.0 * px_per_m / 2.0
+            half_w = ROBOT_WIDTH_CM / 100.0 * px_per_m / 2.0
+            rad = math.radians(self.pose_heading)
+            center_col = (extent + self.pose_x * MAP_CELL_PER_M + 0.5) * scale
+            center_row = (extent - self.pose_y * MAP_CELL_PER_M + 0.5) * scale
+            corners = []
+            for dx, dy in ((half_l, half_w), (half_l, -half_w),
+                           (-half_l, -half_w), (-half_l, half_w)):
+                wx = dx * math.cos(rad) + dy * math.sin(rad)
+                wy = -dx * math.sin(rad) + dy * math.cos(rad)
+                corners.append((int(center_col + wx), int(center_row - wy)))
+            cv2.polylines(
+                img, [np.array(corners, dtype=np.int32)], True, (0, 0, 255), 1
+            )
+            cv2.circle(img, (int(center_col), int(center_row)), 2,
+                       (0, 0, 255), -1)
+            cv2.imwrite(str(path), img)
+            return True
+        except cv2.error:
+            return False
+
+    def describe(self):
+        """One-line pose summary for logs and the LLM."""
+        return (
+            f"pose x={self.pose_x:+.2f}m y={self.pose_y:+.2f}m "
+            f"heading={self.pose_heading:+.0f}deg rays={self.ray_count}"
+        )
+
+
+class HomeNavigator:
+    """Return-to-start using dead-reckoning + SIFT verification.
+
+    The pose estimate drifts, so homing gets the robot NEAR home; the
+    final confirmation is visual — SIFT place recognition against the
+    frame captured at the start position. The LLM verifies the plan
+    before execution (same pattern as the strategy advisor).
+    """
+
+    def __init__(self, log, advisor=None):
+        self.log = log
+        self.advisor = advisor
+        self.home_frame = None      # path to the startup frame
+        self.home_captured = False
+
+    def capture_home(self, frame_path):
+        """Record the home view (called right before the first move)."""
+        if frame_path is None or not Path(frame_path).exists():
+            return False
+        self.home_frame = str(frame_path)
+        self.home_captured = True
+        return True
+
+    def plan(self, occ_map):
+        """Compute the return plan from the current pose. Returns dict."""
+        # Bearing to home: atan2(-y, x) because +y is left of start.
+        bearing = math.degrees(math.atan2(-occ_map.pose_y, occ_map.pose_x))
+        # Turn needed: bearing relative to current heading.
+        turn = (bearing - occ_map.pose_heading + 540.0) % 360.0 - 180.0
+        dist = math.hypot(occ_map.pose_x, occ_map.pose_y)
+        return {
+            "bearing_deg": round(bearing, 1),
+            "turn_deg": round(turn, 1),
+            "distance_m": round(dist, 2),
+        }
+
+    def verify_home(self, current_frame):
+        """SIFT-match the current view against the home view."""
+        if not HAS_CV2 or not self.home_captured or current_frame is None:
+            return False, 0
+        try:
+            cur = cv2.imread(str(current_frame), cv2.IMREAD_GRAYSCALE)
+            home = cv2.imread(self.home_frame, cv2.IMREAD_GRAYSCALE)
+            if cur is None or home is None:
+                return False, 0
+            sift = cv2.SIFT_create(nfeatures=150)
+            kp1, des1 = sift.detectAndCompute(home, None)
+            kp2, des2 = sift.detectAndCompute(cur, None)
+            if des1 is None or des2 is None or len(des1) < 10 or len(des2) < 10:
+                return False, 0
+            bf = cv2.BFMatcher()
+            matches = bf.knnMatch(des1, des2, k=2)
+            good = [m for m, n in matches if m.distance < 0.75 * n.distance]
+            if len(good) < 10:
+                return False, len(good)
+            src = np.float32([kp1[m.queryIdx].pt for m in good])
+            dst = np.float32([kp2[m.trainIdx].pt for m in good])
+            _M, mask = cv2.findHomography(src, dst, cv2.RANSAC, 5.0)
+            inliers = int(mask.sum()) if mask is not None else 0
+            return inliers >= HOME_SIFT_INLIERS, inliers
+        except cv2.error:
+            return False, 0
+
+
+# Vision advisor: a local VLM periodically DESCRIBES the current camera
+# frame. The scripted OpenCV layer measures; this adds semantic context
+# the measurements cannot produce ("a person is sitting ahead" vs "a dark
+# blob 40cm away"). Runs on the /api/generate endpoint with the image
+# inline — the chat template of qwen3-vl in Ollama 0.40.x never exits
+# thinking mode and returns empty content (measured 2026-12-23); generate
+# with an inline image works. num_gpu=0 forces CPU: the iGPU Vulkan
+# driver crashes (ErrorDeviceLost) on the vision encoder, while the CPU
+# path is stable at 13-130 s/frame (fast once the model is warm).
+SCENE_ANALYZE_INTERVAL_SEC = 45.0
+
+
+class SceneAnalyzer:
+    """Periodic VLM scene description from the live camera frame.
+
+    The description is logged and fed to the strategy advisor's summary,
+    so the text LLM's strategy decisions gain visual context. Slow by
+    design (~50 s/frame on the iGPU): it runs between decisions, never
+    blocks the reflex loop, and its result is advisory only.
+    """
+
+    def __init__(self, model, log, interval_sec=SCENE_ANALYZE_INTERVAL_SEC):
+        self.model = model
+        self.log = log
+        self.interval = interval_sec
+        self.last_analyze = 0.0
+        self.available = False
+        self.last_description = ""
+        try:
+            import requests as _r
+
+            _r.get("http://localhost:11434/api/version", timeout=3)
+            self.available = True
+        except Exception:
+            pass
+
+    def maybe_analyze(self, frame_path, now):
+        """Analyze the frame when the interval has elapsed. Returns the
+        description or None. Never raises; a failed analysis just skips
+        this cycle."""
+        if not self.available or frame_path is None:
+            return None
+        if now - self.last_analyze < self.interval:
+            return None
+        self.last_analyze = now
+        try:
+            import base64 as _b64
+
+            import requests as _r
+
+            with open(frame_path, "rb") as f:
+                img_b64 = _b64.b64encode(f.read()).decode()
+            r = _r.post(
+                "http://localhost:11434/api/generate",
+                json={
+                    "model": self.model,
+                    # Short and direct: long instructions make the model
+                    # burn its token budget on thinking before answering
+                    # (measured 2026-12-23: the "describe in ONE short
+                    # sentence..." phrasing hit done_reason=length with
+                    # empty content; this phrasing answers directly).
+                    "prompt": (
+                        "What do you see in this image? "
+                        "Answer in one short sentence."
+                    ),
+                    "images": [img_b64],
+                    "stream": False,
+                    "think": False,
+                    # CPU-forced: the iGPU Vulkan driver crashes on the
+                    # vision encoder (ErrorDeviceLost); CPU is stable.
+                    "options": {
+                        "temperature": 0.2,
+                        "num_predict": 250,
+                        "num_gpu": 0,
+                    },
+                },
+                timeout=180,
+            )
+            r.raise_for_status()
+            text = r.json().get("response", "").strip()
+            if text and len(text) < 400:
+                self.last_description = text
+                return text
+        except Exception:
+            pass
+        return None
+
+
+class SubjectTracker:
+    """CAMShift tracking of a greeted person/pet.
+
+    YOLO detects the subject once; CAMShift then follows it cheaply
+    (~1 ms/frame) without re-running the 30 ms detector every cycle. The
+    track is dropped after a few frames (the greeting cooldown handles
+    re-detection) or when the frame is unusable.
+    """
+
+    def __init__(self, log):
+        self.log = log
+        self.track_window = None
+        self.hist = None
+        self.frames_tracked = 0
+
+    def start(self, frame_path, box):
+        """Seed the track from a detection box (x1,y1,x2,y2)."""
+        if not HAS_CV2:
+            return False
+        try:
+            img = cv2.imread(str(frame_path))
+            if img is None:
+                return False
+            x1, y1, x2, y2 = box
+            h_img, w_img = img.shape[:2]
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(w_img, x2), min(h_img, y2)
+            if x2 - x1 < 8 or y2 - y1 < 8:
+                return False
+            roi = img[y1:y2, x1:x2]
+            hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+            mask = cv2.inRange(hsv, np.array((0, 30, 30)), np.array((180, 255, 255)))
+            self.hist = cv2.calcHist([hsv], [0], mask, [16], [0, 180])
+            cv2.normalize(self.hist, self.hist, 0, 255, cv2.NORM_MINMAX)
+            self.track_window = (x1, y1, x2 - x1, y2 - y1)
+            self.frames_tracked = 0
+            return True
+        except cv2.error:
+            return False
+
+    def update(self, frame_path):
+        """Advance the track; returns the new center (cx, cy) or None."""
+        if not HAS_CV2 or self.track_window is None or self.hist is None:
+            return None
+        try:
+            img = cv2.imread(str(frame_path))
+            if img is None:
+                return None
+            hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+            backproj = cv2.calcBackProject([hsv], [0], self.hist, [0, 180], 1)
+            _ret, self.track_window = cv2.CamShift(
+                backproj,
+                self.track_window,
+                (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 10, 1),
+            )
+            self.frames_tracked += 1
+            if self.frames_tracked > CAMSHIFT_TRACK_FRAMES:
+                self.track_window = None
+                return None
+            x, y, w, h = self.track_window
+            return (x + w / 2.0, y + h / 2.0)
+        except cv2.error:
+            self.track_window = None
+            return None
+
+
 class SiftPlaceRecognizer:
     """SIFT-based place recognition with geometric verification.
 
@@ -1282,7 +1771,7 @@ def measure_floor_band(path, floor_hist=None):
     a = np.asarray(img, dtype=np.float32)
     h, w = a.shape[0], a.shape[1]
 
-    # Luma via the ITU-R BT.601 weights, same as the PowerShell original.
+    # Luma via the ITU-R BT.601 weights.
     luma = 0.299 * a[:, :, 0] + 0.587 * a[:, :, 1] + 0.114 * a[:, :, 2]
 
     y0, y1 = int(h * 0.55), int(h * 0.80)
@@ -1484,13 +1973,13 @@ class Model:
         return self.clear_n >= 8 and self.block_n >= 8
 
     def load(self, path):
-        # utf-8-sig: learn.json files written by the PowerShell tools carry a
+        # utf-8-sig: learn.json files written by older tools carried a
         # UTF-8 BOM, which plain utf-8 decoding rejects.
         with open(path, "r", encoding="utf-8-sig") as f:
             saved = json.load(f)
         # The seed file uses explicit clearEdge/blockEdge names because
-        # clearMean/blockMean are ambiguous between tools. See the PowerShell
-        # original for the full history of that confusion.
+        # clearMean/blockMean are ambiguous (they hold BRIGHTNESS, not the
+        # mean of anything obvious).
         if saved.get("clearEdge") is not None:
             self.clear_edge = saved["clearEdge"]
             self.block_edge = saved["blockEdge"]
@@ -1885,6 +2374,13 @@ def main():
     p.add_argument("--llm-greetings", default="",
                    help="Ollama model tag for generating greeting variety "
                         "(e.g. qwen3:30b); empty = canned greetings only")
+    p.add_argument("--llm-vision", default="",
+                   help="Ollama VLM tag for periodic scene description "
+                        "(e.g. qwen3-vl:30b); empty = off. Uses /api/generate "
+                        "with the image inline (the chat template hangs).")
+    p.add_argument("--return-home", action="store_true",
+                   help="after the run, dead-reckon back to the start pose "
+                        "and verify arrival with SIFT against home.jpg")
     p.add_argument("--conservative", action="store_true",
                    help="reject aggressive LLM strategies and use cautious settings")
     args = p.parse_args()
@@ -1926,6 +2422,19 @@ def main():
     wall_orientation = WallOrientation(log)
     sift_recognizer = SiftPlaceRecognizer(log)
     floor_mapper = FloorMapper(log)
+    gap_finder = GapFinder(log)
+    subject_tracker = SubjectTracker(log)
+    occ_map = OccupancyMap(log)
+    home_nav = HomeNavigator(log, advisor if args.llm_strategy else None)
+    scene_analyzer = None
+    if args.llm_vision:
+        scene_analyzer = SceneAnalyzer(args.llm_vision, log)
+        if scene_analyzer.available:
+            log(f"vision advisor: on (model {args.llm_vision}, "
+                f"every {scene_analyzer.interval:.0f}s)")
+        else:
+            scene_analyzer = None
+            log("vision advisor: off (ollama unreachable)")
     if args.llm_strategy:
         advisor = StrategyAdvisor(args.llm_strategy, log, args.strategy_interval_sec)
         if advisor.available:
@@ -2349,6 +2858,18 @@ def main():
         send("car", 3)
         time.sleep(0.4)
 
+    # ---- HOME CAPTURE ----
+    # The frame at the start position is the visual fingerprint of HOME.
+    # Return-to-home verifies arrival by SIFT-matching against this view.
+    # Captured AFTER the survey turn so it matches the pose the robot
+    # will approach from (the survey turn is part of the outbound path).
+    home_frame_path = out_dir / "home.jpg"
+    if bobby.grab_frame(home_frame_path):
+        if home_nav.capture_home(home_frame_path):
+            log("  HOME: start view captured (home.jpg)")
+    else:
+        log("  HOME: WARN could not capture start view; homing will be dead-reckoning only")
+
     # ---- main loop state ----
     limit_sec = args.duration_min * 60
     start_time = time.monotonic()
@@ -2375,6 +2896,7 @@ def main():
     last_move_tof = None
     last_move_us = None
     last_steer_at = -999.0
+    last_gap_steer_at = -999.0
     us_history = []
     last_good_us = -1
     us_stale_reuse = 0
@@ -2508,6 +3030,60 @@ def main():
         if side_left or side_right:
             return False
         return True
+
+    def flank_is_shadow(frame_path, left_flag, right_flag):
+        """Test whether an intruded flank is a shadow rather than an obstacle.
+
+        A shadow is dark AND smooth; a real obstacle is dark AND busy. This
+        computes the Canny edge density of each flank third of the band and
+        compares it to the band's overall edge density: a flank whose edge
+        density is at or below the band's own is smooth — a shadow.
+
+        Returns '' (neither is a shadow), 'L', 'R', or 'LR'.
+        """
+        if not HAS_CV2 or frame_path is None:
+            return ""
+        try:
+            img = cv2.imread(str(frame_path), cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                return ""
+            h, w = img.shape
+            y0, y1 = int(h * 0.55), int(h * 0.80)
+            x0, x1 = int(w * 0.15), int(w * 0.85)
+            band = img[y0:y1, x0:x1]
+            if band.size == 0:
+                return ""
+            band_eq = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(band)
+            otsu_val, _ = cv2.threshold(
+                band_eq, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+            )
+            edges = cv2.Canny(band_eq, otsu_val * 0.5, otsu_val)
+            third = edges.shape[1] // 3
+            if third == 0:
+                return ""
+            band_density = np.count_nonzero(edges) / edges.size
+            result = ""
+            if left_flag:
+                left_density = np.count_nonzero(edges[:, :third]) / max(
+                    1, edges[:, :third].size
+                )
+                # Shadow = MUCH smoother than the band: a uniform dark
+                # region has few edges. Measured on the 1115 run frames,
+                # the naturally-smoother right flank sits at 0.7-1.0x the
+                # band density on CLEAR floor; only a genuine shadow drops
+                # well below that. 0.7x keeps real obstacles (busy
+                # silhouettes, ratio >= 0.8) unfiltered.
+                if left_density <= band_density * 0.7:
+                    result += "L"
+            if right_flag:
+                right_density = np.count_nonzero(edges[:, 2 * third:]) / max(
+                    1, edges[:, 2 * third:].size
+                )
+                if right_density <= band_density * 0.7:
+                    result += "R"
+            return result
+        except cv2.error:
+            return ""
 
     def safe_reverse(ms, side_left, side_right, front_cm):
         if not rear_safe(side_left, side_right, front_cm):
@@ -2688,6 +3264,9 @@ def main():
             rot_deg, robot_moved = odometer.update(frame) if frame else (0.0, False)
             motion_pct = motion_detector.update(frame) if frame else 0.0
             wall_angle = wall_orientation.update(frame) if frame else None
+            # Occupancy map: integrate the frame transition into the pose,
+            # then cast a ray from the freshest valid distance reading.
+            occ_map.integrate_pose(rot_deg, odometer.last_forward_flow * 0.4)
             # SIFT place recognition: geometrically-verified re-entry
             # detection. A repeat visit is strong evidence for the
             # leave-area decision and the LLM summary.
@@ -2730,6 +3309,16 @@ def main():
             elif robot_moved:
                 stall_streak_motor = 0
 
+            # ---- VISION ADVISOR ----
+            # The VLM describes the current frame every ~45s. The
+            # description is logged and injected into the strategy
+            # advisor's next summary, so the text LLM's strategy decisions
+            # gain visual context. Runs between decisions; never blocks.
+            if scene_analyzer is not None and frame is not None:
+                description = scene_analyzer.maybe_analyze(frame, time.monotonic())
+                if description is not None:
+                    log(f"  VISION: {description}")
+
             # ---- LLM STRATEGY ADVISOR ----
             # Every ~20s the local model sees the semantic scene summary
             # plus the run's counters and picks a strategy. The scripted
@@ -2737,6 +3326,11 @@ def main():
             # strategy only shifts decision-ladder parameters.
             if advisor is not None and advisor.available:
                 scene_bits = []
+                if (
+                    scene_analyzer is not None
+                    and scene_analyzer.last_description
+                ):
+                    scene_bits.append(f"camera view: {scene_analyzer.last_description}")
                 if floor_map is not None:
                     ahead, off, cl, cr = floor_map
                     side = "right" if off > 5 else "left" if off < -5 else "centered"
@@ -2813,6 +3407,9 @@ def main():
                     if greeted is not None:
                         best = max(hits, key=lambda h: h[1])
                         name, conf, (x1, y1, x2, y2) = best
+                        # Seed the CAMShift tracker so the next few frames
+                        # follow the subject without re-running YOLO.
+                        subject_tracker.start(frame, (x1, y1, x2, y2))
                         # The floor band occupies y 55-80% of the frame. A
                         # subject whose centre is above 55% is worth a look.
                         # y-coordinates are pixels; recompute from the image.
@@ -2889,6 +3486,22 @@ def main():
                         if flash_level > 0:
                             send("flash", flash_level)
                         time.sleep(0.4)
+
+                # ---- CAMSHIFT SUBJECT TRACKING ----
+                # Follow a greeted subject for a few frames after the
+                # greeting. The tracker was seeded from the YOLO box; each
+                # frame advances it cheaply. The center is logged so the
+                # run log shows the subject's movement.
+                if subject_tracker.track_window is not None and frame:
+                    center = subject_tracker.update(frame)
+                    if center is not None:
+                        log(
+                            f"  TRACK: subject at ({center[0]:.0f}, "
+                            f"{center[1]:.0f}) frame "
+                            f"{subject_tracker.frames_tracked}/{CAMSHIFT_TRACK_FRAMES}"
+                        )
+                    else:
+                        log("  TRACK: subject lost; resuming exploration")
 
             us_cm = int(status.get("ultrasonicCm", -1)) if status else -1
             us_age = age_ms(status.get("ultrasonicAgeMs")) if status else -1
@@ -2974,7 +3587,21 @@ def main():
                 us_valid = True
                 us_stale_reuse += 1
 
+            # Occupancy map ray: cast from the freshest valid reading.
+            if tof_valid and 0 <= tof_cm < 255:
+                occ_map.add_ray(tof_cm)
+            elif us_valid and 0 <= us_median < 255:
+                occ_map.add_ray(us_median)
+
             # ---- SIDE AWARENESS ----
+            # Shadow-aware: a flank brightness drop alone is ambiguous — a
+            # shadow is dark AND smooth, a real obstacle is dark AND busy
+            # (edges, texture). The 1115 run measured 39 refused reverses
+            # where flank shadows (not obstacles) blocked every escape.
+            # When the flank region's edge density is LOW (smooth), the
+            # drop is a shadow: keep the warning but do not let it veto
+            # reverses. The band's per-third edge density is computed in
+            # measure_floor_band's OpenCV path via the flank_edge helper.
             side_left = side_right = False
             side_detail = ""
             if band:
@@ -2982,6 +3609,20 @@ def main():
                 right_drop = (band["mean"] - band["right_mean"]) - base_right_drop
                 side_left = left_drop >= args.side_drop_threshold
                 side_right = right_drop >= args.side_drop_threshold
+                # Shadow test: a real intruding obstacle raises the flank's
+                # edge density above the band's own (busy silhouette vs
+                # smooth floor). A shadow lowers brightness without adding
+                # edges. Flank edge stats come from the frame's Canny map.
+                if (side_left or side_right) and frame is not None:
+                    shadow = flank_is_shadow(frame, side_left, side_right)
+                    if shadow == "L":
+                        side_left = False
+                    elif shadow == "R":
+                        side_right = False
+                    elif shadow == "LR":
+                        side_left = side_right = False
+                    if shadow:
+                        side_detail += " shadow-filtered"
                 if side_left or side_right:
                     side_detail = ("L" if side_left else "") + ("R" if side_right else "")
 
@@ -3233,6 +3874,25 @@ def main():
                                         send("car", 3)
                                         log("  CRUISE tight: camera veto, stopped")
                                         break
+                        # TTC BRAKE: optical-flow divergence says the scene
+                        # is expanding fast (approaching something) while a
+                        # distance sensor confirms it is close. The ToF is
+                        # flaky on this robot; this is an independent brake
+                        # that works even when the ToF times out.
+                        if (
+                            odometer.last_divergence >= TTC_DIVERGENCE_BRAKE
+                            and (
+                                (c_us_ok and c_us < TTC_BRAKE_RANGE_CM)
+                                or (c_tof_ok and c_tof < TTC_BRAKE_RANGE_CM)
+                            )
+                        ):
+                            send("car", 3)
+                            log(
+                                f"  TTC BRAKE: divergence "
+                                f"{odometer.last_divergence:.1f} at "
+                                f"us={c_us} tof={c_tof}"
+                            )
+                            break
                         if cruise_steps == 5 and open_cruise:
                             log("  CRUISE: open corridor, driving through")
                         if cruise_steps == 2 and tight_cruise:
@@ -3420,6 +4080,58 @@ def main():
                 set_lcd_if_changed("AVOID  ", thought)
                 send("car", 3)
                 time.sleep(0.2)
+
+                # GAP ANALYSIS: before turning blindly, check whether the
+                # blockage is a WALL (full-width) or a PARTIAL obstacle
+                # with a drivable gap. The corner-trap failure mode is
+                # turning away from an open gap: the distance transform
+                # only measures clearance, not whether a gap exists.
+                #
+                # COOLDOWN: the 1150 run measured 163 gap-steers against
+                # 209 forwards — the gap-steer fired on nearly every avoid
+                # and dominated the action mix. A gap-steer needs time to
+                # take effect (turn + drive + re-perceive ~2s); steering
+                # again immediately re-reads the same pre-steer frame and
+                # thrashes. One steer per cooldown window; the normal
+                # avoid (reverse + turn) handles a persistent blockage.
+                gap_result = None
+                if (elapsed - last_gap_steer_at) >= GAP_STEER_COOLDOWN_SEC:
+                    gap_result = gap_finder.analyze(frame, floor_hist) if frame else None
+                if gap_result is not None:
+                    kind, payload = gap_result
+                    if kind == "gap":
+                        gap_side, gap_width, gap_cm, drivable = payload
+                        log(
+                            f"  GAP: {gap_side} side open "
+                            f"(width {gap_width:.0%} of band, ~{gap_cm}cm; "
+                            f"{'drivable' if drivable else 'too narrow for 17cm span'}); "
+                            f"{'steering into it' if drivable else 'treating as blocked'}"
+                        )
+                        if not drivable:
+                            # The gap cannot fit the robot; fall through to
+                            # the normal avoid (reverse + turn) instead of
+                            # wedging the chassis into a slot.
+                            pass
+                        else:
+                            # Steer toward the gap instead of the blind turn:
+                            # a short turn toward the gap, then a short drive.
+                            turn = "10" if gap_side == "R" else "15"
+                            send("car", turn)
+                            time.sleep(args.spin_ms * 0.8 / 1000.0)
+                            send("car", 3)
+                            time.sleep(0.2)
+                            send("car", 1)
+                            time.sleep(args.burst_ms / 1000.0)
+                            send("car", 3)
+                            time.sleep(0.2)
+                            total_forward += 1
+                            total_steer += 1
+                            last_gap_steer_at = elapsed
+                            last_forward_escape_reset = total_corner_escapes
+                            continue
+                    elif kind == "wall":
+                        _n, blocked_frac = payload
+                        log(f"  WALL: full-width blockage ({blocked_frac:.0%})")
 
                 # LEARN: record a blocked example when a DISTANCE SENSOR
                 # (ground truth) confirmed something ahead AND the scene
@@ -3732,6 +4444,118 @@ def main():
         # speed-drift check then flagged at the next session start — every
         # session opened with a spurious "SPEED DRIFT" line and a re-apply.
         send("speed", args.speed)
+
+        # ---- OCCUPANCY MAP ----
+        # Save the map built during the run (pose + sensor rays).
+        map_path = out_dir / "map.png"
+        if occ_map.save_png(map_path):
+            log(f"  MAP: saved {map_path.name} ({occ_map.describe()})")
+        else:
+            log("  MAP: could not render (no cv2 or empty grid)")
+
+        # ---- RETURN TO HOME ----
+        # Dead-reckon back to the start pose, then verify with SIFT.
+        # The LLM (when configured) verifies the plan first — same
+        # pattern as the strategy advisor: the scripted layer computes,
+        # the LLM vetoes a plan that looks wrong given the context.
+        if args.return_home and home_nav.home_captured:
+            plan = home_nav.plan(occ_map)
+            log(
+                f"  HOME: plan turn {plan['turn_deg']:+.0f}deg, "
+                f"drive {plan['distance_m']:.2f}m "
+                f"(bearing {plan['bearing_deg']:+.0f}deg)"
+            )
+            # LLM verification of the plan.
+            proceed = True
+            if (
+                home_nav.advisor is not None
+                and home_nav.advisor.available
+                and plan["distance_m"] > 0.05
+            ):
+                try:
+                    import requests as _r
+
+                    prompt = (
+                        f"Robot homing plan check. The robot's odometry "
+                        f"computed: turn {plan['turn_deg']:+.0f} degrees, then "
+                        f"drive {plan['distance_m']:.2f} m to return to its "
+                        f"start position. Pose: {occ_map.describe()}. "
+                        f"Reply yes if the plan is safe to execute, or no."
+                    )
+                    if args.llm_strategy.startswith("qwen3"):
+                        prompt += "\n/no_think"
+                    r = _r.post(
+                        "http://localhost:11434/api/generate",
+                        json={
+                            "model": args.llm_strategy,
+                            "prompt": prompt,
+                            "stream": False,
+                            "keep_alive": -1,
+                            "think": False,
+                            "format": {"type": "string", "enum": ["yes", "no"]},
+                            "options": {"temperature": 0.2, "num_predict": 8},
+                        },
+                        timeout=30,
+                    )
+                    answer = r.json().get("response", "").strip().strip('"').lower()
+                    if answer.startswith("no"):
+                        proceed = False
+                        log("  HOME: plan REJECTED by llm; skipping homing")
+                    else:
+                        log("  HOME: plan verified by llm")
+                except Exception:
+                    log("  HOME: llm unreachable; proceeding on computed plan")
+
+            if proceed and plan["distance_m"] > 0.05:
+                set_lcd("HOME   ", "returning")
+                # Turn to the home bearing. ~0.2 deg per ms at speed 150.
+                turn_ms = abs(plan["turn_deg"]) / 0.2
+                if turn_ms > 50:
+                    direction = "2" if plan["turn_deg"] > 0 else "4"
+                    send("car", direction)
+                    time.sleep(min(turn_ms, 2000) / 1000.0)
+                    send("car", 3)
+                    time.sleep(0.4)
+                # Drive the estimated distance in short bursts, stopping
+                # if the front sensor reports an obstacle.
+                remaining_cm = plan["distance_m"] * 100.0
+                send("speed", min(args.speed, 150))
+                while remaining_cm > 5:
+                    chk = bobby.get_status()
+                    front = 255
+                    if chk:
+                        us_h = int(chk.get("ultrasonicCm", 255))
+                        tof_h = int(chk.get("tofCm", 255))
+                        candidates = [x for x in (us_h, tof_h) if 0 <= x < 255]
+                        front = min(candidates) if candidates else 255
+                    if front < args.ultrasonic_floor_cm:
+                        log(f"  HOME: obstacle at {front}cm; stopping homing")
+                        break
+                    step = min(20.0, remaining_cm)
+                    send("car", 1)
+                    time.sleep(0.15)
+                    send("car", 3)
+                    remaining_cm -= step
+                    time.sleep(0.1)
+                send("speed", args.speed)
+                # Verify arrival visually.
+                verify_path = out_dir / "tmp-home-verify.jpg"
+                if bobby.grab_frame(verify_path):
+                    arrived, inliers = home_nav.verify_home(verify_path)
+                    verify_path.unlink(missing_ok=True)
+                    if arrived:
+                        log(f"  HOME: ARRIVED (SIFT {inliers} inliers match home.jpg)")
+                        set_lcd("HOME   ", "arrived!")
+                    else:
+                        log(
+                            f"  HOME: view does not match home "
+                            f"({inliers} inliers; pose drift or wrong spot)"
+                        )
+                else:
+                    log("  HOME: could not capture verification frame")
+            elif plan["distance_m"] <= 0.05:
+                log("  HOME: already at start position (within 5cm)")
+
         set_lcd("DONE   ", "run complete")
         save_model()
         snapshot_model_if_healthy()

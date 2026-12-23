@@ -22,20 +22,11 @@ python3 -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
-Windows:
-
-```powershell
-py -m venv .venv
-.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-```
-
 OpenCV is included because it enables additional lighting-tolerant classifier
 features (Canny edge density + Otsu bimodality) and YOLO object detection.
 Without OpenCV, exploration falls back to the basic classifier.
 
-On Linux/macOS, use `.venv/bin/python` if you do not activate the environment.
-On Windows, use `.venv\Scripts\python`.
+Use `.venv/bin/python` if you do not activate the environment.
 
 ### Optional: local LLM interventions
 
@@ -59,9 +50,18 @@ For greeting variety, add `--llm-greetings qwen3:30b`: the local model
 writes a fresh line when Bobby meets a person or pet, falling back to the
 canned pool when Ollama is unreachable or slow.
 
+For periodic scene understanding, add `--llm-vision qwen3-vl:30b`: a local
+vision-language model describes the current camera frame every ~45 s
+("a person is sitting ahead", "the path is clear"). The description is
+logged and fed into the strategy advisor's context. Vision inference
+uses the `/api/generate` endpoint with the image inline — the `qwen3-vl`
+chat template in current Ollama builds never exits thinking mode and
+returns empty content; `generate` works. Expect ~50 s per frame on an
+integrated GPU.
+
 ### 3. Verify the robot is reachable
 
-```powershell
+```bash
 python -c "import requests; print(requests.get('http://192.168.254.105/status', timeout=4).json())"
 ```
 
@@ -89,23 +89,7 @@ python tools/bobby_auto_learn.py --ip 192.168.254.105 \
   --slow-approach-cm 100 \
   --sweep-every-moves 4 \
   --seed-model runs/2026-12-22-2358/learn.json \
-  --llm-strategy qwen2.5:1.5b
-```
-
-```powershell
-# Windows (PowerShell)
-python tools/bobby_auto_learn.py --ip 192.168.254.105 `
-  --total-hours 0.5 `
-  --session-minutes 10 `
-  --speed 150 `
-  --burst-ms 150 `
-  --spin-ms 450 `
-  --reverse-ms 300 `
-  --ultrasonic-floor-cm 60 `
-  --slow-approach-cm 100 `
-  --sweep-every-moves 4 `
-  --seed-model runs/2026-12-22-2358/learn.json `
-  --llm-strategy qwen2.5:1.5b
+  --llm-strategy qwen3:30b
 ```
 
 | Parameter | Meaning |
@@ -127,21 +111,11 @@ supervisor.
 In a second terminal:
 
 ```bash
-# Linux / macOS
 python tools/bobby_supervisor.py --run-dir runs/2026-12-22-2358 \
   --ip 192.168.254.105 \
   --speed 150 \
   --servo 42 \
-  --llm --llm-model qwen2.5:1.5b
-```
-
-```powershell
-# Windows (PowerShell)
-python tools/bobby_supervisor.py --run-dir runs/2026-12-22-2358 `
-  --ip 192.168.254.105 `
-  --speed 150 `
-  --servo 42 `
-  --llm --llm-model qwen2.5:1.5b
+  --llm --llm-model qwen3:30b
 ```
 
 The supervisor watches the run's log and `/status`. On a trigger
@@ -161,10 +135,11 @@ The LLM layer needs [Ollama](https://ollama.com) running locally.
 | macOS / Linux | `curl -fsSL https://ollama.com/install.sh \| sh` |
 | Windows | `winget install Ollama.Ollama` (or download the installer from [ollama.com](https://ollama.com)) |
 
-**Pull the model** (same on every platform):
+**Pull the models** (same on every platform):
 
 ```bash
-ollama pull qwen2.5:1.5b
+ollama pull qwen3:30b        # text: strategy, greetings, interventions
+ollama pull qwen3-vl:30b     # vision: periodic scene description
 ```
 
 **Keep the model permanently loaded** (no cold-start delay on
@@ -182,10 +157,6 @@ sudo systemctl edit ollama
 # macOS (launchd) — set it in your shell profile or via launchctl:
 launchctl setenv OLLAMA_KEEP_ALIVE -1
 # then restart the Ollama app
-
-# Windows (PowerShell, persists for the user)
-[Environment]::SetEnvironmentVariable("OLLAMA_KEEP_ALIVE", "-1", "User")
-# then restart the Ollama service
 ```
 
 **Verify it's serving** (same on every platform):
@@ -221,13 +192,7 @@ strategies and the supervisor writes `INTERVENTION.md` for a human instead.
 ### 4. Watch the run
 
 ```bash
-# Linux / macOS
 tail -f runs/2026-12-22-2358/cam.log
-```
-
-```powershell
-# Windows (PowerShell)
-Get-Content runs/2026-12-22-2358/cam.log -Tail 20 -Wait
 ```
 
 Key log lines to look for:
@@ -268,19 +233,7 @@ python tools/bobby_auto_learn.py \
   --reverse-ms 350 \
   --ultrasonic-floor-cm 50 \
   --slow-approach-cm 80 \
-  --sweep-every-moves 4
-```
-
-```powershell
-# Windows (PowerShell)
-python tools/bobby_auto_learn.py `
-  --speed 150 `
-  --burst-ms 250 `
-  --spin-ms 450 `
-  --reverse-ms 350 `
-  --ultrasonic-floor-cm 50 `
-  --slow-approach-cm 80 `
-  --sweep-every-moves 4 `
+  --sweep-every-moves 4 \
   --conservative
 ```
 
@@ -304,8 +257,7 @@ python tools/bobby_auto_learn.py --speed 150 \
 ```
 
 Without `--seed-model`, a fresh run folder starts from scratch. The model
-format is shared with the PowerShell tools, so a model trained by either
-tool works with the other.
+format is portable across machines and runs.
 
 ### Portable model snapshots
 
@@ -375,6 +327,30 @@ The camera classifier is nearest-centroid over learned features:
 | canny % *(OpenCV)* | low | higher |
 | bimodality *(OpenCV)* | low (one population) | high (silhouette splits histogram) |
 
+Additional OpenCV layers active during live runs:
+
+- **Gap finding** — contour analysis of the floor band classifies a blockage
+  as a *wall* (full-width, turn away) or a *partial obstacle with a gap*
+  (steer into the largest clear span instead of turning blindly).
+- **Shadow-aware flanks** — a flank brightness drop alone is ambiguous; a
+  shadow is dark *and smooth*, a real obstacle is dark *and busy*. Flank
+  edge density at ≤0.7× the band's own means shadow: the reverse is
+  allowed instead of refused.
+- **Time-to-contact braking** — optical-flow divergence plus a close
+  distance reading brakes the cruise before contact, independent of the
+  flaky ToF.
+- **CAMShift subject tracking** — after greeting a person/pet, the subject
+  is followed for a few frames (~1 ms/frame) without re-running YOLO.
+- **Occupancy map** — visual odometry integrates a running pose; every
+  valid distance reading casts a ray (free cells along it, occupied at the
+  endpoint). Rendered to `map.png` at run end: black=wall, white=free,
+  gray=unknown, red=robot, green=start.
+- **Return to home** (`--return-home`) — after the run, the robot
+  dead-reckons back to its start pose (turn to bearing, drive the
+  estimated distance in obstacle-checked bursts), then verifies arrival
+  with SIFT against `home.jpg` captured at startup. The local LLM
+  verifies the plan before execution when configured.
+
 Every avoid/confirm updates the clusters, so the robot adapts to the actual
 room and lighting rather than fixed thresholds. A stale model (learned in a
 different lighting) is automatically re-based onto the calibration floor at
@@ -435,23 +411,6 @@ Runs older than 3 days get frames pruned; older than 14 days get zipped.
 `learn.json`, logs, and intervention evidence are always kept. Safe to
 schedule weekly.
 
-## PowerShell equivalents
-
-The original tools still work and are the reference implementation:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File tools/bobby-auto-learn.ps1 -Speed 150
-```
-
-| Python | PowerShell | Notes |
-|---|---|---|
-| `bobby_explore.py` | `bobby-cam-explore.ps1` | Same decision ladder, same model format |
-| `bobby_auto_learn.py` | `bobby-auto-learn.ps1` | Same health checks + speed-drift detection |
-
-The Python versions add OpenCV features and run cross-platform; the
-PowerShell versions need no installs on Windows. Both can share `learn.json`
-files.
-
 ## Firmware
 
 | Board | Sketch | Flash with |
@@ -468,7 +427,7 @@ See [WIRING.md](WIRING.md) for the full pin map and power notes, and
 **Robot unreachable** — check it's powered and on the same network. The
 status endpoint is the single source of truth:
 
-```powershell
+```bash
 curl http://192.168.254.105/status
 ```
 

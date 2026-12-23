@@ -1,0 +1,21 @@
+{
+  "clearEdge": 19.6,
+  "clearStd": 85.4,
+  "clearMean": 112.8,
+  "blockEdge": 6.9,
+  "blockStd": 36.7,
+  "blockMean": 126.5,
+  "clearCanny": 7.1,
+  "blockCanny": 2.5,
+  "clearBimod": 0.906,
+  "blockBimod": 0.698,
+  "clearN": 1138,
+  "blockN": 2033,
+  "edgeScale": 11.5,
+  "stdScale": 9.2,
+  "meanScale": 38.8,
+  "cannyScale": 6.0,
+  "bimodScale": 0.25,
+  "servo": 42,
+  "measuredAt": "2026-12-23"
+}

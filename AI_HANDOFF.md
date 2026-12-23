@@ -6,6 +6,11 @@ Use this note to continue work with another AI model. The checked-out source
 and current hardware state are authoritative; do not assume a compiled build
 has been uploaded to either board.
 
+> **Toolchain change (2026-12-23):** the PowerShell tools were removed. The
+> Python tools in `tools/` are the only supported toolchain. Historical
+> sections below reference the `.ps1` scripts they superseded; read them as
+> the history of decisions that the Python tools inherited.
+
 ## Project
 
 - Workspace/repository: `5.2_ESP32Cam_WIFI_Web` (ESP32-CAM web/camera firmware).
@@ -329,8 +334,9 @@ sensor; the HC-SR04 ultrasonic is secondary.
 
 ## Autonomous explorer (2026-11-13)
 
-`tools/bobby-cam-explore.ps1` drives the robot from the PC over HTTP. It is
-PowerShell-only, so changes to it need no flashing.
+`tools/bobby_explore.py` drives the robot from the PC over HTTP, so changes
+to it need no flashing. (The original PowerShell implementation was removed
+in 2026-12; Python is the only supported toolchain.)
 
 Sensor priority: iToF primary, ultrasonic secondary, camera floor-band
 analysis as tie-breaker.
@@ -351,11 +357,11 @@ analysis as tie-breaker.
 - **Side awareness.** The floor band is split into left/centre/right thirds so
   a flank intrusion is noticed before Bobby drifts into it. The motors cannot
   strafe, so the response is a brief turn away.
-- `tools/bobby-auto-learn.ps1` chains sessions with health checks
+- `tools/bobby_auto_learn.py` chains sessions with health checks
   (`bootCount`, `rssi`, `tofAgeMs`) and recovery, logging to `auto.log`.
-- `tools/bobby-test-directions.ps1` exercises all ten `car` directions and
-  measures motion by frame difference, since a spin in place barely changes
-  the forward distance.
+- The direction-test tooling (removed with the PowerShell scripts)
+  exercised all ten `car` directions and measured motion by frame
+  difference, since a spin in place barely changes the forward distance.
 
 ### Bugs found and fixed in the explorer
 

@@ -1,0 +1,32 @@
+{
+  "clearEdge": 22.3,
+  "clearStd": 63.5,
+  "clearMean": 93.5,
+  "clearCanny": 10.9,
+  "clearBimod": 0.805,
+  "blockEdge": 19.9,
+  "blockStd": 49.7,
+  "blockMean": 117.7,
+  "blockCanny": 8.6,
+  "blockBimod": 0.729,
+  "clearN": 4887,
+  "blockN": 8258,
+  "edgeScale": 11.5,
+  "stdScale": 9.2,
+  "meanScale": 38.8,
+  "cannyScale": 6.0,
+  "bimodScale": 0.25,
+  "servo": 42,
+  "measuredAt": "2026-12-23",
+  "mergedFrom": [
+    "learn-2026-11-14-original-hand-measured.json",
+    "learn-2026-12-22-tile-floor.json",
+    "learn-2026-12-23-auto.json",
+    "learn.json",
+    "learn.json",
+    "learn.json",
+    "learn.json",
+    "learn.json",
+    "learn.json"
+  ]
+}
