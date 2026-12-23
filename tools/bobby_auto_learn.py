@@ -77,6 +77,12 @@ def main():
     auto_log = out_dir / "auto.log"
     explorer = repo_root / "tools" / "bobby_explore.py"
 
+    # Shared HTTP interface from the library (single source of truth).
+    sys.path.insert(0, str(repo_root / "tools"))
+    from bobby_lib.robot import Bobby
+
+    robot = Bobby(args.ip)
+
     def log(line):
         entry = f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  {line}"
         print(entry, flush=True)
@@ -84,22 +90,10 @@ def main():
             f.write(entry + "\n")
 
     def send(var, val):
-        try:
-            requests.get(
-                f"http://{args.ip}/control",
-                params={"var": var, "val": str(val)},
-                timeout=2,
-            )
-        except requests.RequestException:
-            pass
+        robot.send_cmd(var, val)
 
     def get_status():
-        try:
-            r = requests.get(f"http://{args.ip}/status", timeout=4)
-            r.raise_for_status()
-            return r.json()
-        except (requests.RequestException, ValueError):
-            return None
+        return robot.get_status()
 
     def initialize_robot():
         send("car", 3)

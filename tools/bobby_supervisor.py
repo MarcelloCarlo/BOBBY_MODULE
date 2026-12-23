@@ -113,6 +113,12 @@ def main():
     marker = run_dir / "INTERVENTION.md"
     status_url = f"http://{args.ip}/status"
 
+    # Shared HTTP interface (fire-and-forget commands).
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from bobby_lib.robot import Bobby
+
+    robot = Bobby(args.ip)
+
     def log(line):
         print(f"{datetime.now().strftime('%H:%M:%S')}  {line}", flush=True)
 
@@ -132,11 +138,7 @@ def main():
         """Stop everything, capture evidence, write the marker, exit."""
         log(f"*** TRIGGER: {trigger} — {detail}")
         log("stopping robot...")
-        try:
-            requests.get(f"http://{args.ip}/control",
-                         params={"var": "car", "val": "3"}, timeout=4)
-        except requests.RequestException:
-            pass
+        robot.send_cmd("car", 3)
 
         log("killing runner processes...")
         try:
@@ -332,15 +334,8 @@ def main():
                         f"  REBOOT detected (bootCount {baseline_boot} -> {boot}); "
                         f"re-applying speed={args.speed} servo={args.servo}"
                     )
-                    try:
-                        requests.get(f"http://{args.ip}/control",
-                                     params={"var": "speed", "val": str(args.speed)},
-                                     timeout=3)
-                        requests.get(f"http://{args.ip}/control",
-                                     params={"var": "servo", "val": str(args.servo)},
-                                     timeout=3)
-                    except requests.RequestException:
-                        pass
+                    robot.send_cmd("speed", args.speed)
+                    robot.send_cmd("servo", args.servo)
                 baseline_boot = boot
 
             us_age = st.get("ultrasonicAgeMs", 2**31)

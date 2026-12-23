@@ -25,6 +25,18 @@ from pathlib import Path
 
 import requests
 
+# Shared HTTP interface from the library (also fixes the venv site-packages
+# path for the explorer module import below).
+_REPO = Path(__file__).resolve().parent.parent
+for _libdir in (_REPO / ".venv" / "lib", _REPO / ".venv" / "lib64"):
+    if _libdir.is_dir():
+        for _p in sorted(_libdir.glob("python*/site-packages")):
+            _s = str(_p)
+            if _s not in sys.path:
+                sys.path.insert(0, _s)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bobby_lib.robot import Bobby
+
 # Load the explorer module to reuse its SIFT verification (single source
 # of truth for HOME_SIFT_INLIERS and the matching logic). The explorer's
 # module-level imports (numpy, cv2) need the venv's site-packages; when
@@ -98,33 +110,17 @@ def main():
     if dist < 0.05:
         print("already at home (within 5cm); verifying view anyway")
 
-    base = f"http://{args.ip}"
+    # Shared HTTP interface from the library.
+    robot = Bobby(args.ip)
 
     def send(var, val):
-        try:
-            requests.get(f"{base}/control", params={"var": var, "val": str(val)},
-                         timeout=2)
-        except requests.RequestException:
-            pass
+        robot.send_cmd(var, val)
 
     def status():
-        try:
-            r = requests.get(f"{base}/status", timeout=4)
-            r.raise_for_status()
-            return r.json()
-        except (requests.RequestException, ValueError):
-            return None
+        return robot.get_status()
 
     def grab(path):
-        try:
-            r = requests.get(f"{base}/capture", params={"_cb": int(time.time() * 1000)},
-                             timeout=8)
-            if r.status_code == 200 and len(r.content) > 2000:
-                Path(path).write_bytes(r.content)
-                return True
-        except requests.RequestException:
-            pass
-        return False
+        return robot.grab_frame(path)
 
     # Stop and set speed before any maneuver.
     send("car", 3)

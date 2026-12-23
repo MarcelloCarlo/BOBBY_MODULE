@@ -52,6 +52,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 
 from bobby_explore import measure_floor_band, FloorMapper, WallOrientation, MotionDetector  # noqa: E402
+from bobby_lib.robot import Bobby  # noqa: E402
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
 DEFAULT_MODEL = "gemma3:12b"
@@ -402,16 +403,10 @@ def validate_plan(plan):
 
 def execute_plan(steps, ip):
     """Run the validated plan against the robot. Returns True if it ran."""
-    base = f"http://{ip}/control"
-
-    def send(var, val):
-        try:
-            requests.get(base, params={"var": var, "val": str(val)}, timeout=3)
-        except requests.RequestException:
-            pass
+    robot = Bobby(ip)
 
     # Reverse gently: the rear is unobserved.
-    send("speed", 150)
+    robot.send_cmd("speed", 150)
     for step in steps:
         action, seconds = step["action"], step["seconds"]
         log(f"  LLM step: {action} {seconds}s"
@@ -423,24 +418,24 @@ def execute_plan(steps, ip):
             remaining = seconds
             while remaining > 0:
                 pulse = min(0.3, remaining)
-                send("car", 5)
+                robot.send_cmd("car", 5)
                 time.sleep(pulse)
-                send("car", 3)
+                robot.send_cmd("car", 3)
                 remaining -= pulse
                 if remaining > 0:
                     time.sleep(0.15)
         elif action == "turn":
-            send("car", "2" if step["direction"] == "right" else "4")
+            robot.send_cmd("car", "2" if step["direction"] == "right" else "4")
             time.sleep(seconds)
-            send("car", 3)
+            robot.send_cmd("car", 3)
         elif action == "forward":
-            send("car", 1)
+            robot.send_cmd("car", 1)
             time.sleep(seconds)
-            send("car", 3)
+            robot.send_cmd("car", 3)
         elif action == "leave":
-            send("car", 1)
+            robot.send_cmd("car", 1)
             time.sleep(3.0)
-            send("car", 3)
+            robot.send_cmd("car", 3)
             time.sleep(0.3)
             send("car", "2")
             time.sleep(2.0)
