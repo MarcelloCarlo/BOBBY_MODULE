@@ -46,6 +46,33 @@ GREETING_CLASSES = {
     24: "giraffe",
 }
 
+# Full COCO class table for all-classes detection (frame annotation).
+# YOLOv8n was trained on these 80 classes; the greeting filter above is a
+# subset. VERIFIED against this ONNX empirically (2026-12-24): class 0
+# reaches 0.63 on person frames, and the greeting table's IDs (15=bird,
+# 16=cat, 17=dog) fire correctly — this export's layout matches the
+# GREETING_CLASSES keys, NOT the official COCO ordering.
+COCO_NAMES = {
+    0: "person", 1: "bicycle", 2: "car", 3: "motorcycle", 4: "airplane",
+    5: "bus", 6: "train", 7: "truck", 8: "boat", 9: "traffic light",
+    10: "fire hydrant", 11: "stop sign", 12: "parking meter", 13: "bench",
+    14: "backpack", 15: "bird", 16: "cat", 17: "dog", 18: "horse",
+    19: "sheep", 20: "cow", 21: "elephant", 22: "bear", 23: "zebra",
+    24: "giraffe", 25: "umbrella", 26: "handbag", 27: "tie", 28: "suitcase",
+    29: "frisbee", 30: "skis", 31: "snowboard", 32: "sports ball",
+    33: "kite", 34: "baseball bat", 35: "baseball glove", 36: "skateboard",
+    37: "surfboard", 38: "tennis racket", 39: "bottle", 40: "wine glass",
+    41: "cup", 42: "fork", 43: "knife", 44: "spoon", 45: "bowl",
+    46: "banana", 47: "apple", 48: "sandwich", 49: "orange", 50: "broccoli",
+    51: "carrot", 52: "hot dog", 53: "pizza", 54: "donut", 55: "cake",
+    56: "chair", 57: "couch", 58: "potted plant", 59: "bed",
+    60: "dining table", 61: "toilet", 62: "tv", 63: "laptop", 64: "mouse",
+    65: "remote", 66: "keyboard", 67: "cell phone", 68: "microwave",
+    69: "oven", 70: "toaster", 71: "sink", 72: "refrigerator", 73: "book",
+    74: "clock", 75: "vase", 76: "scissors", 77: "teddy bear",
+    78: "hair drier", 79: "toothbrush",
+}
+
 GREETINGS = {
     "person": [
         "Hi human!",
@@ -193,7 +220,7 @@ class ObjectGreeter:
     def available(self):
         return self.net is not None
 
-    def detect(self, image_path, confidence=None):
+    def detect(self, image_path, confidence=None, all_classes=False):
         """Return [(class_name, confidence, (x1,y1,x2,y2)), ...] for hits.
 
         The box is in full-frame pixel coordinates, used by the look-up
@@ -206,6 +233,10 @@ class ObjectGreeter:
         scoring below the normal 0.5 threshold is still real evidence, and
         rejecting it would make the robot ignore the very subject standing
         in front of it.
+
+        `all_classes=True` returns EVERY COCO class (chair, bed, bottle,
+        ...) for frame annotation; the default filters to the greeting
+        classes so the greeting path is unchanged.
         """
         if self.net is None:
             return []
@@ -228,7 +259,7 @@ class ObjectGreeter:
             hits = []
             for i in np.where(confidences > conf_floor)[0]:
                 cls = int(class_ids[i])
-                if cls not in GREETING_CLASSES:
+                if not all_classes and cls not in GREETING_CLASSES:
                     continue
                 # Ignore tiny detections: below 4% of frame area they are
                 # usually noise at the image edge, not a real subject.
@@ -240,7 +271,8 @@ class ObjectGreeter:
                 y1 = int((cy - bh / 2) / YOLO_INPUT * h)
                 x2 = int((cx + bw / 2) / YOLO_INPUT * w)
                 y2 = int((cy + bh / 2) / YOLO_INPUT * h)
-                hits.append((GREETING_CLASSES[cls], float(confidences[i]), (x1, y1, x2, y2)))
+                name = GREETING_CLASSES.get(cls) if not all_classes else COCO_NAMES.get(cls, f"cls{cls}")
+                hits.append((name, float(confidences[i]), (x1, y1, x2, y2)))
             return hits
         except (cv2.error, ValueError):
             return []

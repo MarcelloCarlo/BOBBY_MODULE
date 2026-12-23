@@ -618,6 +618,54 @@ def main():
     else:
         log("  HOME: WARN could not capture start view; homing will be dead-reckoning only")
 
+    def annotate_frame(path, hits, caption):
+        """Draw labeled boxes around detected objects + the VLM caption.
+
+        Each detection gets a green box with its label BELOW the box
+        (name + confidence). The VLM's scene description renders in a
+        bottom caption bar. Drawn in-place on the saved JPEG so every
+        kept frame is self-describing. Never raises — annotation failure
+        must not lose the frame."""
+        if not HAS_CV2:
+            return
+        try:
+            img = cv2.imread(str(path))
+            if img is None:
+                return
+            h_img = img.shape[0]
+            for name, conf, (x1, y1, x2, y2) in hits:
+                cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                label = f"{name} {conf:.2f}"
+                (tw, th), _ = cv2.getTextSize(
+                    label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1
+                )
+                # Label placement priority: BELOW the box, ABOVE the box,
+                # then INSIDE the box's top-left corner (big boxes that
+                # span most of the frame leave no room outside — measured
+                # f0010: a box y0-453 pushed the label into the caption
+                # bar and buried it).
+                ly = y2 + th + 6
+                if ly > h_img - 26:          # would hit the caption bar
+                    ly = y1 - 4              # above the box
+                if ly - th - 4 < 0:          # above is off-frame too
+                    ly = y1 + th + 8         # inside the box, top-left
+                lx = min(x1, img.shape[1] - tw - 6)
+                cv2.rectangle(img, (lx, ly - th - 4),
+                              (lx + tw + 4, ly + 2), (0, 255, 0), -1)
+                cv2.putText(img, label, (lx + 2, ly - 3),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+            if caption:
+                # Caption bar at the bottom of the frame.
+                (tw, th), _ = cv2.getTextSize(caption, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+                bar_h = th + 12
+                cv2.rectangle(img, (0, h_img - bar_h), (img.shape[1], h_img),
+                              (0, 0, 0), -1)
+                cv2.putText(img, caption[:120], (6, h_img - 8),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            cv2.imwrite(str(path), img)
+        except cv2.error:
+            pass
+
     # ---- main loop state ----
     limit_sec = args.duration_min * 60
     start_time = time.monotonic()
@@ -665,6 +713,7 @@ def main():
     last_motion_wait_at = -1e9
     # Cycle counter for the every-Nth-cycle object detection.
     detection_cycle = 0
+    last_hits = []   # most recent YOLO detections, for frame annotation
     # Stuck-ToF detector state.
     tof_history = []
     tof_stuck_streak = 0
@@ -1248,6 +1297,7 @@ def main():
             detection_cycle += 1
             if frame and greeter.available and detection_cycle % GREETING_EVERY_N_CYCLES == 0:
                 hits = greeter.detect(frame)
+                last_hits = hits
                 if hits:
                     greeted = greeter.maybe_greet(hits, time.monotonic(), set_lcd_greeting)
 
@@ -2268,6 +2318,22 @@ def main():
                 frame_index += 1
                 keep = frame_dir / f"f{frame_index:04d}.jpg"
                 frame.rename(keep)
+                # Annotate: ALL-CLASS YOLO boxes (chair, bed, bottle, ...)
+                # with labels under each box, plus the VLM's scene caption
+                # in the bottom bar. A fresh all-classes pass on the saved
+                # frame (~30ms) — the greeting path's filtered detections
+                # are unchanged.
+                if greeter.available:
+                    # Lower floor for annotation: furniture in dim rooms
+                    # scores 0.3-0.5 (measured: chairs at 0.32-0.43); the
+                    # greeting path keeps its stricter 0.5.
+                    all_hits = greeter.detect(keep, confidence=0.3,
+                                              all_classes=True)
+                    annotate_frame(
+                        keep,
+                        all_hits,
+                        scene_analyzer.last_description if scene_analyzer else "",
+                    )
             elif frame:
                 frame.unlink(missing_ok=True)
 

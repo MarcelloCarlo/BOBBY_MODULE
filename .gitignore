@@ -11,3 +11,4 @@ runs/
 # holds the real values and must never be committed.
 secrets.h
 tools/__pycache__
+tools/bobby_lib/__pycache__
