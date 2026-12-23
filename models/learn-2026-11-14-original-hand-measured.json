@@ -1,0 +1,16 @@
+{
+  "clearEdge": 11.2,
+  "clearStd": 29.5,
+  "clearMean": 100.7,
+  "blockEdge": 22.7,
+  "blockStd": 38.7,
+  "blockMean": 61.9,
+  "edgeScale": 11.5,
+  "stdScale": 9.2,
+  "meanScale": 38.8,
+  "clearN": 8,
+  "blockN": 8,
+  "servo": 42,
+  "measuredAt": "2026-11-14",
+  "note": "Open floor is bright and smooth; chair legs are dark and busy. Nearest-centroid over edge/std/mean. Supersedes the servo-90 model, which saw the ceiling and therefore had the edge relationship inverted."
+}

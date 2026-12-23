@@ -274,6 +274,20 @@ Without `--seed-model`, a fresh run folder starts from scratch. The model
 format is shared with the PowerShell tools, so a model trained by either
 tool works with the other.
 
+### Portable model snapshots
+
+Curated snapshots live in [models/](models/) (committed to the repo), so a
+fresh clone on any machine starts with the accumulated learning:
+
+```bash
+python tools/bobby_auto_learn.py --speed 150 \
+  --seed-model models/learn-2026-12-22-tile-floor.json
+```
+
+See [models/README.md](models/README.md) for how the snapshots transfer
+between machines and rooms (short answer: the startup rebase re-anchors
+the lighting-dependent parts automatically).
+
 ## What the robot does while learning
 
 The decision ladder, in priority order:
