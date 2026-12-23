@@ -55,6 +55,10 @@ For ongoing strategy advice during exploration, add
 summaries, not raw camera frames. Add `--conservative` to reject its
 aggressive strategy and retain cautious thresholds.
 
+For greeting variety, add `--llm-greetings qwen3:30b`: the local model
+writes a fresh line when Bobby meets a person or pet, falling back to the
+canned pool when Ollama is unreachable or slow.
+
 ### 3. Verify the robot is reachable
 
 ```powershell
@@ -316,6 +320,23 @@ python tools/bobby_auto_learn.py --speed 150 \
 See [models/README.md](models/README.md) for how the snapshots transfer
 between machines and rooms (short answer: the startup rebase re-anchors
 the lighting-dependent parts automatically).
+
+The runner seeds from `models/learn-2026-12-22-tile-floor.json` by default;
+pass `--seed-model ""` to start from a blank model.
+
+### Merging snapshots
+
+Consolidate every snapshot and run model into one, weighted by sample
+count (a 2,000-sample live run dominates an 8-sample hand baseline):
+
+```bash
+python tools/bobby_merge_models.py                    # models/ + runs/
+python tools/bobby_merge_models.py models/*.json --out models/learn-merged.json
+```
+
+Seed the next run from the merged model exactly like any other snapshot.
+A healthy run also snapshots its model into `models/` automatically
+(many forwards, few escapes, well-separated clusters).
 
 ## What the robot does while learning
 

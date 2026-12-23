@@ -41,11 +41,17 @@ def main():
     p.add_argument("--max-recover-attempts", type=int, default=10)
     p.add_argument("--min-rssi", type=int, default=-85)
     p.add_argument("--out-dir", default="")
-    p.add_argument("--seed-model", default="")
+    # Defaults to the curated tile-floor snapshot (3,110 samples from ~2.5 h
+    # of live runs) so a fresh run starts from the accumulated learning
+    # instead of a blank model. Pass --seed-model "" to start fresh.
+    p.add_argument("--seed-model",
+                   default="models/learn-2026-12-22-tile-floor.json")
     # Passed through to the explorer's LLM strategy advisor.
     p.add_argument("--llm-strategy", default="",
                    help="Ollama model tag for continuous strategy advice")
     p.add_argument("--strategy-interval-sec", type=float, default=20.0)
+    p.add_argument("--llm-greetings", default="",
+                   help="Ollama model tag for greeting variety; empty = canned")
     p.add_argument("--conservative", action="store_true",
                    help="reject aggressive LLM strategies in each explorer session")
     args = p.parse_args()
@@ -193,6 +199,8 @@ def main():
             if args.llm_strategy:
                 cmd += ["--llm-strategy", args.llm_strategy,
                         "--strategy-interval-sec", str(args.strategy_interval_sec)]
+            if args.llm_greetings:
+                cmd += ["--llm-greetings", args.llm_greetings]
             if args.conservative:
                 cmd.append("--conservative")
 

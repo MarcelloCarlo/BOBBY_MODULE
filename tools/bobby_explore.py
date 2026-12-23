@@ -41,6 +41,7 @@ import json
 import math
 import random
 import re
+import shutil
 import sys
 import time
 from datetime import datetime
@@ -144,6 +145,78 @@ def greeting_for(class_name):
     return _random.choice(pool)
 
 
+class GreetingGenerator:
+    """Generates fresh greeting lines with the local LLM (Ollama).
+
+    The canned pools never run out, but a robot that says the same eight
+    lines forever feels scripted. When Ollama is reachable, this asks the
+    local model for a short, friendly line for the detected class and
+    falls back to the canned pool on any failure (offline, slow, or an
+    over-long answer). The LCD is 16 chars per row, so anything longer is
+    truncated by set_lcd_greeting anyway; we cap the request here to keep
+    latency bounded.
+    """
+
+    def __init__(self, model, log):
+        self.model = model
+        self.log = log
+        self.available = False
+        try:
+            import requests as _r
+
+            _r.get("http://localhost:11434/api/version", timeout=3)
+            self.available = True
+        except Exception:
+            pass  # offline: canned greetings still work
+
+    def generate(self, class_name):
+        """Return an LLM greeting line, or None to use the canned pool."""
+        if not self.available:
+            return None
+        try:
+            import json as _json
+
+            import requests as _r
+
+            prompt = (
+                f"Write one short, warm greeting a small robot would say to a "
+                f"{class_name} it sees. Maximum 16 characters. Reply with the "
+                f"greeting text only, no quotes, no explanation."
+            )
+            if self.model.startswith("qwen3"):
+                prompt += "\n/no_think"
+            r = _r.post(
+                "http://localhost:11434/api/generate",
+                json={
+                    "model": self.model,
+                    "prompt": prompt,
+                    "stream": False,
+                    "keep_alive": -1,
+                    "think": False,
+                    # Schema-constrained JSON: without it the model spends
+                    # its token budget thinking and num_predict truncates
+                    # before any greeting text appears (measured 2026-12-23:
+                    # plain text returned "Hmm, the user wants..." then cut).
+                    "format": {
+                        "type": "object",
+                        "properties": {"greeting": {"type": "string"}},
+                        "required": ["greeting"],
+                    },
+                    "options": {"temperature": 0.9, "num_predict": 48},
+                },
+                timeout=8,
+            )
+            r.raise_for_status()
+            parsed = _json.loads(r.json().get("response", ""))
+            text = str(parsed.get("greeting", "")).strip().strip('"').strip()
+            # Reject unusable answers: empty, over-long, or meta-commentary.
+            if not text or len(text) > 40 or "\n" in text:
+                return None
+            return text[:16]
+        except Exception:
+            return None
+
+
 class ObjectGreeter:
     """Runs YOLOv8n on captured frames and greets people/animals.
 
@@ -152,9 +225,10 @@ class ObjectGreeter:
     on with the rest of its perception.
     """
 
-    def __init__(self, model_path, log):
+    def __init__(self, model_path, log, greeting_generator=None):
         self.log = log
         self.net = None
+        self.greeting_generator = greeting_generator
         self.last_greet_at = {}  # class name -> monotonic time
         if not HAS_CV2:
             return
@@ -232,9 +306,16 @@ class ObjectGreeter:
             if now - last < GREETING_COOLDOWN_SEC:
                 continue
             self.last_greet_at[class_name] = now
-            message = greeting_for(class_name)
+            message = None
+            source = "canned"
+            if self.greeting_generator is not None:
+                message = self.greeting_generator.generate(class_name)
+                if message is not None:
+                    source = "llm"
+            if message is None:
+                message = greeting_for(class_name)
             set_lcd_greeting(message)
-            self.log(f"  GREET: {class_name} ({conf:.2f}) -> \"{message}\"")
+            self.log(f"  GREET: {class_name} ({conf:.2f}) -> \"{message}\" [{source}]")
             return class_name
         return None
 
@@ -1801,6 +1882,9 @@ def main():
                         "(e.g. qwen2.5:1.5b); empty = off")
     p.add_argument("--strategy-interval-sec", type=float, default=20.0,
                    help="seconds between strategy consultations")
+    p.add_argument("--llm-greetings", default="",
+                   help="Ollama model tag for generating greeting variety "
+                        "(e.g. qwen3:30b); empty = canned greetings only")
     p.add_argument("--conservative", action="store_true",
                    help="reject aggressive LLM strategies and use cautious settings")
     args = p.parse_args()
@@ -1824,7 +1908,17 @@ def main():
     bobby = Bobby(args.ip)
     floor_hist = FloorHistogram() if HAS_CV2 else None
     link = LinkAdapter(bobby, log)
-    greeter = ObjectGreeter(Path(__file__).parent / "models" / "yolov8n.onnx", log)
+    greeting_generator = None
+    if args.llm_greetings:
+        greeting_generator = GreetingGenerator(args.llm_greetings, log)
+        if greeting_generator.available:
+            log(f"greeting generator: on (model {args.llm_greetings})")
+        else:
+            greeting_generator = None
+            log("greeting generator: off (ollama unreachable)")
+    greeter = ObjectGreeter(
+        Path(__file__).parent / "models" / "yolov8n.onnx", log, greeting_generator
+    )
     recognizer = PlaceRecognizer(log)
     odometer = VisualOdometer(log)
     escape_planner = EscapePlanner(log)
@@ -1859,8 +1953,6 @@ def main():
         log("learn.json cleared (--reset-model)")
     if not learn_path.exists() and args.seed_model and Path(args.seed_model).exists():
         try:
-            import shutil
-
             shutil.copy(args.seed_model, learn_path)
             log(f"seeded model from {args.seed_model}")
         except OSError:
@@ -1882,6 +1974,39 @@ def main():
             model.save(learn_path, args.servo_center)
         except OSError:
             log("WARN: could not save learn.json")
+
+    def snapshot_model_if_healthy():
+        """Copy a healthy run's model into models/ as a portable snapshot.
+
+        Criteria (mirrors models/README.md): a long, healthy run with many
+        forwards, no interventions, and good cluster separation. This keeps
+        the curated folder growing automatically so a fresh clone starts
+        with the accumulated learning. Never raises: a snapshot failure is
+        logged and the run still ends normally.
+        """
+        try:
+            sep = model.separation()
+            if sep is None or sep < MIN_SEPARATION:
+                return
+            if total_forward < 40 or total_avoid > total_forward:
+                return
+            if total_unstuck + total_corner_escapes > 3:
+                return
+            if model.clear_n + model.block_n < 100:
+                return
+            snapshots = Path(__file__).resolve().parent.parent / "models"
+            snapshots.mkdir(exist_ok=True)
+            name = f"learn-{datetime.now().strftime('%Y-%m-%d')}-auto.json"
+            target = snapshots / name
+            if target.exists():
+                return  # today's healthy snapshot already saved
+            shutil.copyfile(learn_path, target)
+            log(
+                f"  SNAPSHOT: healthy run model saved to models/{name} "
+                f"(fwd={total_forward} avoid={total_avoid} sep={sep:.2f})"
+            )
+        except OSError:
+            log("WARN: could not write model snapshot")
 
     # ---- setup ----
     log("=== CAMERA-FIRST EXPLORER (python) START ===")
@@ -3609,6 +3734,7 @@ def main():
         send("speed", args.speed)
         set_lcd("DONE   ", "run complete")
         save_model()
+        snapshot_model_if_healthy()
         log(
             f"=== END: fwd={total_forward} avoid={total_avoid} steer={total_steer} "
             f"stuck={total_unstuck} blind={total_blind} rearX={total_rear_blocked} "

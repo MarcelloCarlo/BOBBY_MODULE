@@ -34,5 +34,17 @@ separation), copy the run's `learn.json` here with a descriptive name:
 learn-<date>-<surface-or-room>.json
 ```
 
+The explorer does this automatically: at the end of a run with ≥40
+forwards, more forwards than avoids, at most 3 unstuck/corner escapes,
+at least 100 learned samples, and well-separated clusters, it copies its
+model to `models/learn-<date>-auto.json`.
+
+Snapshots can be consolidated with the merge tool, which weights each
+snapshot by its sample count:
+
+```bash
+python tools/bobby_merge_models.py            # merges models/ + runs/
+```
+
 The compaction tool (`tools/bobby_compact.py`) never touches this folder —
 it only prunes `runs/`.
