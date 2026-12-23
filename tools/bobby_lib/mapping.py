@@ -145,8 +145,13 @@ class OccupancyMap:
             return
         self.ray_count += 1
         rad = math.radians(heading_deg)
-        dx = math.cos(rad)
-        dy = -math.sin(rad)
+        # Round to kill floating-point noise: cos(180deg) is -1.0 but
+        # -sin(180deg) is -1.2e-16, which shifts floor() across the cell
+        # boundary and lands axis-pure rays one cell off-axis (measured:
+        # survey rays at 0/90/180/270 all misplaced). Same fix as
+        # flank_clearance_cm.
+        dx = round(math.cos(rad), 9)
+        dy = round(-math.sin(rad), 9)
         dist_m = distance_cm / 100.0
         # Mark free cells along the ray (sampled every half-cell).
         steps = max(1, int(dist_m * MAP_CELL_PER_M * 2))
@@ -171,19 +176,17 @@ class OccupancyMap:
         CLEAR floor, overlapping the shadow range)."""
         offset = -90.0 if side == "L" else 90.0
         rad = math.radians(self.pose_heading + offset)
-        # Round to kill floating-point noise: cos(270deg) is -1.8e-17, not
-        # 0, which shifts floor() across the cell boundary and makes the
-        # scan miss walls placed by the equivalent ray.
+        # Integer cell stepping (same rationale as rear_clearance_cm).
         dx = round(math.cos(rad), 9)
         dy = round(-math.sin(rad), 9)
-        step = 1.0 / MAP_CELL_PER_M
-        steps = int(max_cm / 100.0 / step)
+        base_cx, base_cy = self._cell(self.pose_x, self.pose_y)
+        steps = int(max_cm / 100.0 * MAP_CELL_PER_M)
         for i in range(2, steps + 1):
-            t = i * step
-            cx, cy = self._cell(self.pose_x + dx * t, self.pose_y + dy * t)
+            cx = base_cx + int(round(dx * i))
+            cy = base_cy + int(round(dy * i))
             c = self.cells.get((cx, cy))
             if c and c[1] >= 1:
-                return t * 100.0
+                return i / MAP_CELL_PER_M * 100.0
         return None
 
     def rear_clearance_cm(self, max_cm=60.0):
@@ -197,16 +200,20 @@ class OccupancyMap:
         2-hit wall threshold): rear rays are rare and precious, and a
         false 'clear' is costlier than a false 'blocked'."""
         rad = math.radians(self.pose_heading + 180.0)
-        dx = math.cos(rad)
-        dy = -math.sin(rad)
-        step = 1.0 / MAP_CELL_PER_M  # one cell (10 cm)
-        steps = int(max_cm / 100.0 / step)
+        # Integer cell stepping: floating-point accumulation (t = i*step
+        # with step=0.1) drifts by ~1e-16 per step and shifts floor()
+        # across cell boundaries (measured: i=3 landed at cell -4 instead
+        # of -3). Stepping whole cells in index space is exact.
+        dx = round(math.cos(rad), 9)
+        dy = round(-math.sin(rad), 9)
+        base_cx, base_cy = self._cell(self.pose_x, self.pose_y)
+        steps = int(max_cm / 100.0 * MAP_CELL_PER_M)
         for i in range(2, steps + 1):  # skip the robot's own footprint cells
-            t = i * step
-            cx, cy = self._cell(self.pose_x + dx * t, self.pose_y + dy * t)
+            cx = base_cx + int(round(dx * i))
+            cy = base_cy + int(round(dy * i))
             c = self.cells.get((cx, cy))
             if c and c[1] >= 1:
-                return t * 100.0
+                return i / MAP_CELL_PER_M * 100.0
         return None
 
     def save_png(self, path):

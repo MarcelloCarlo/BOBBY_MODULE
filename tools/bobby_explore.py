@@ -486,6 +486,15 @@ def main():
 
             rot = odometer.turn_since()
             survey.append((rot, us, tof, cam_blk, band_m))
+            # Feed the occupancy map: the survey is a full-circle sweep,
+            # so its readings give the map rear/side coverage BEFORE the
+            # first move — the first avoid's rear check then has data
+            # instead of relying on the reactive probe (measured 2251:
+            # the robot bumped backward with no rear memory).
+            if 0 <= us < 255:
+                occ_map.add_ray_at(rot, us)
+            if 0 <= tof < 255:
+                occ_map.add_ray_at(rot, tof)
             if abs(rot - last_rot) < 2.0:
                 stall += 1
             else:
