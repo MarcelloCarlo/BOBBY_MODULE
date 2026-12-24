@@ -31,6 +31,20 @@ GREETING_COOLDOWN_SEC = 45.0
 # cooldown prevents repeat announcements while keeping detection current.
 GREETING_EVERY_N_CYCLES = 1
 
+# TEMPORAL CONFIRMATION: a subject must be seen in this many consecutive
+# frames (or within a short window) before a greeting fires. A single
+# 0.5-confidence frame can be noise — a shadow, a reflection, a partial
+# view — and greeting on it makes the robot feel trigger-happy. Two
+# consecutive frames at 0.5, or one frame at 0.65+, is a real subject.
+GREETING_CONFIRM_FRAMES = 2
+GREETING_HIGH_CONFIDENCE = 0.65
+
+# ADAPTIVE CONFIDENCE: when the ultrasonic confirms something solid is
+# physically close (under ~1m), the visual evidence needed drops — the
+# subject exists, so a partial view scoring 0.35 is still real. The
+# explorer passes the us distance through detect_context.
+GREETING_US_CONFIRMED_CONF = 0.35
+
 # COCO class ids this build cares about.
 GREETING_CLASSES = {
     0: "person",
@@ -209,6 +223,8 @@ class ObjectGreeter:
         self.net = None
         self.greeting_generator = greeting_generator
         self.last_greet_at = {}  # class name -> monotonic time
+        # Temporal confirmation: class -> consecutive-frame streak.
+        self.streaks = {}
         if not HAS_CV2:
             return
         try:
@@ -277,19 +293,37 @@ class ObjectGreeter:
         except (cv2.error, ValueError):
             return []
 
-    def maybe_greet(self, hits, now, set_lcd_greeting):
-        """Fire a greeting if the class is off cooldown. Returns the class.
+    def maybe_greet(self, hits, now, set_lcd_greeting, us_cm=None):
+        """Fire a greeting if the class is confirmed and off cooldown.
 
-        `hits` items are (class_name, confidence, box) 3-tuples from detect();
-        the box is unused here but must be unpacked to match. The greeting is
-        rendered via set_lcd_greeting, which puts it on the LOWER row and
-        leaves the state display on top.
+        TEMPORAL CONFIRMATION: a class greets only after
+        GREETING_CONFIRM_FRAMES consecutive detections, OR one detection
+        at GREETING_HIGH_CONFIDENCE+, OR any detection when the ultrasonic
+        confirms something solid is physically close (us_cm under 100).
+        This kills single-frame false positives (shadows, reflections)
+        while keeping genuine subjects — a person walking past is seen
+        twice in consecutive frames; a shadow is not.
+
+        `hits` items are (class_name, confidence, box) 3-tuples from
+        detect(). The greeting is rendered via set_lcd_greeting, which
+        puts it on the LOWER row and leaves the state display on top.
         """
+        us_confirms = us_cm is not None and 0 <= us_cm < 100
         for class_name, conf, _box in hits:
+            # Advance the streak for this class.
+            self.streaks[class_name] = self.streaks.get(class_name, 0) + 1
+            confirmed = (
+                self.streaks[class_name] >= GREETING_CONFIRM_FRAMES
+                or conf >= GREETING_HIGH_CONFIDENCE
+                or (us_confirms and conf >= GREETING_US_CONFIRMED_CONF)
+            )
+            if not confirmed:
+                continue
             last = self.last_greet_at.get(class_name, -1e9)
             if now - last < GREETING_COOLDOWN_SEC:
                 continue
             self.last_greet_at[class_name] = now
+            self.streaks[class_name] = 0   # streak consumed by the greeting
             message = None
             source = "canned"
             if self.greeting_generator is not None:
@@ -301,5 +335,10 @@ class ObjectGreeter:
             set_lcd_greeting(message)
             self.log(f"  GREET: {class_name} ({conf:.2f}) -> \"{message}\" [{source}]")
             return class_name
+        # Classes not in this frame's hits lose their streak.
+        seen = {h[0] for h in hits}
+        for cls in list(self.streaks):
+            if cls not in seen:
+                self.streaks[cls] = 0
         return None
 

@@ -1299,7 +1299,10 @@ def main():
                 hits = greeter.detect(frame)
                 last_hits = hits
                 if hits:
-                    greeted = greeter.maybe_greet(hits, time.monotonic(), set_lcd_greeting)
+                    greeted = greeter.maybe_greet(
+                        hits, time.monotonic(), set_lcd_greeting,
+                        us_cm=us_cm if status else None,
+                    )
 
                     # Look up at the subject when the detection sits above
                     # the floor band — that means a face or body, not paws on
@@ -1373,7 +1376,8 @@ def main():
                             probe_hits = greeter.detect(probe, confidence=0.35)
                             if probe_hits:
                                 greeted = greeter.maybe_greet(
-                                    probe_hits, now_mono, set_lcd_greeting
+                                    probe_hits, now_mono, set_lcd_greeting,
+                                    us_cm=us_cm if status else None,
                                 )
                                 if greeted:
                                     best = max(probe_hits, key=lambda h: h[1])
