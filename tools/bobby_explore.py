@@ -1301,7 +1301,7 @@ def main():
                 if hits:
                     greeted = greeter.maybe_greet(
                         hits, time.monotonic(), set_lcd_greeting,
-                        us_cm=us_cm if status else None,
+                        us_cm=status.get("ultrasonicCm") if status else None,
                     )
 
                     # Look up at the subject when the detection sits above
@@ -1377,7 +1377,7 @@ def main():
                             if probe_hits:
                                 greeted = greeter.maybe_greet(
                                     probe_hits, now_mono, set_lcd_greeting,
-                                    us_cm=us_cm if status else None,
+                                    us_cm=status.get("ultrasonicCm") if status else None,
                                 )
                                 if greeted:
                                     best = max(probe_hits, key=lambda h: h[1])
