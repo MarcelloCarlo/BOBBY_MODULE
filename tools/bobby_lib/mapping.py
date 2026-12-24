@@ -38,9 +38,10 @@ HOME_SIFT_INLIERS = 15
 # (measured 1500-gemma: constant PLACE-revisited lines, the robot orbited
 # familiar ground while unmapped room stayed unmapped).
 COVERAGE_CELL_M = 1.0
-# Frontier-seeking engages once the current sector has this many visits:
-# below it the robot is still usefully covering new ground where it is.
-FRONTIER_MIN_VISITS = 12
+# Frontier-seeking engages once the current sector has this many visits.
+# 8 fits a 10-minute session: at ~1 visit/5s of driving, the home sector
+# saturates by mid-session and the robot starts pushing outward.
+FRONTIER_MIN_VISITS = 8
 
 
 class CoverageTracker:
@@ -523,6 +524,10 @@ class SceneAnalyzer:
                 "http://localhost:11434/api/generate",
                 json={
                     "model": self.model,
+                    # NOTE: moondream cannot parse the abstract map grid
+                    # (measured: reads it as "iced coffee"). The pose
+                    # numbers in the log are the reliable spatial source;
+                    # this reading is best-effort for models that can.
                     "prompt": (
                         "Robot map: red=robot, green=home, black=wall, "
                         "white=free. Where is the robot relative to home? "
