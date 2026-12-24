@@ -38,6 +38,9 @@ HOME_SIFT_INLIERS = 15
 # (measured 1500-gemma: constant PLACE-revisited lines, the robot orbited
 # familiar ground while unmapped room stayed unmapped).
 COVERAGE_CELL_M = 1.0
+# Frontier-seeking engages once the current sector has this many visits:
+# below it the robot is still usefully covering new ground where it is.
+FRONTIER_MIN_VISITS = 12
 
 
 class CoverageTracker:
@@ -69,6 +72,38 @@ class CoverageTracker:
             int(math.floor(y_m / COVERAGE_CELL_M)),
         )
         return self.visited.get(key, 0)
+
+    def frontier_heading(self, occ_map, max_range_m=2.0):
+        """Heading (deg) toward the least-visited sector within range.
+
+        Scans 8 compass directions at max_range_m; the sector with the
+        fewest visits wins. Returns None when the current sector is
+        still fresh (below FRONTIER_MIN_VISITS) — frontier-seeking only
+        engages once the robot has thoroughly covered where it is.
+        """
+        cur_key = (
+            int(math.floor(occ_map.pose_x / COVERAGE_CELL_M)),
+            int(math.floor(occ_map.pose_y / COVERAGE_CELL_M)),
+        )
+        if self.visited.get(cur_key, 0) < FRONTIER_MIN_VISITS:
+            return None
+        best_heading, best_visits = None, None
+        for deg in range(0, 360, 45):
+            rad = math.radians(deg)
+            tx = occ_map.pose_x + math.cos(rad) * max_range_m
+            ty = occ_map.pose_y - math.sin(rad) * max_range_m
+            v = self.visits_at(tx, ty)
+            # Ties break toward the smallest turn from the current
+            # heading: minimal rotation, no oscillation between equally
+            # unexplored directions.
+            if best_visits is None or v < best_visits:
+                best_visits, best_heading = v, deg
+            elif v == best_visits and best_heading is not None:
+                def turn_cost(h):
+                    return abs((h - occ_map.pose_heading + 540.0) % 360.0 - 180.0)
+                if turn_cost(deg) < turn_cost(best_heading):
+                    best_heading = deg
+        return best_heading
 
     def prefer_left(self, occ_map):
         """True when the sector 60cm to the LEFT of the pose is less

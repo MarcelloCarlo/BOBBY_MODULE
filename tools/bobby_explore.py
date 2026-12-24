@@ -1644,7 +1644,28 @@ def main():
                 thought = f"clear {tof_cm}cm" if tof_valid and tof_cm < 255 else "clear"
 
                 steer_ready = (elapsed - last_steer_at) >= args.steer_cooldown_sec
-                if steer_ready and side_left and not side_right:
+                # FRONTIER-SEEKING: once the current sector is saturated
+                # (FRONTIER_MIN_VISITS), steer toward the least-visited
+                # sector within 2m. This is what pushes the robot OUT of
+                # its home orbit — the coverage bias alone only breaks
+                # ties on avoid turns, so the robot re-covers the same
+                # ground (measured 1829-explore: 43 PLACE revisits, all
+                # sessions within 3-4 sectors of home).
+                frontier = coverage.frontier_heading(occ_map)
+                if (
+                    frontier is not None
+                    and steer_ready
+                    and not side_left
+                    and not side_right
+                ):
+                    delta = (frontier - occ_map.pose_heading + 540.0) % 360.0 - 180.0
+                    if abs(delta) > 45.0:
+                        action, reason, thought = (
+                            "steerRight" if delta > 0 else "steerLeft",
+                            f"frontier {frontier:.0f}deg",
+                            f"seeking unexplored",
+                        )
+                elif steer_ready and side_left and not side_right:
                     action, reason, thought = "steerRight", f"side L {side_detail}", "side left"
                 elif steer_ready and side_right and not side_left:
                     action, reason, thought = "steerLeft", f"side R {side_detail}", "side right"
